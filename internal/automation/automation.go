@@ -60,6 +60,7 @@ type Engine struct {
 	closedMu                sync.RWMutex
 	wg                      sync.WaitGroup
 	timeTriggerLookbackDays int
+	businessHoursChecker    func(int, time.Time) (bool, error)
 
 	suppressed   map[string]int
 	suppressedMu sync.Mutex
@@ -117,6 +118,10 @@ func (e *Engine) SetConversationStore(store conversationStore) {
 // SetSystemUserID sets the system user ID used to identify events raised by automation actions.
 func (e *Engine) SetSystemUserID(id int) {
 	e.systemUserID = id
+}
+
+func (e *Engine) SetBusinessHoursChecker(check func(int, time.Time) (bool, error)) {
+	e.businessHoursChecker = check
 }
 
 // ReloadRules reloads automation rules from DB.
@@ -253,15 +258,18 @@ func (e *Engine) CreateRule(rule models.RuleRecord) (models.RuleRecord, error) {
 	return result, nil
 }
 
-// DeleteRule deletes a rule by ID.
-func (e *Engine) DeleteRule(id int) error {
-	if _, err := e.q.DeleteRule.Exec(id); err != nil {
+// DeleteRule returns the name of the rule removed by this request.
+func (e *Engine) DeleteRule(id int) (string, error) {
+	var name string
+	if err := e.q.DeleteRule.Get(&name, id); err != nil {
+		if err == sql.ErrNoRows {
+			return "", envelope.NewError(envelope.InputError, e.i18n.T("validation.notFoundRule"), nil)
+		}
 		e.lo.Error("error deleting rule", "error", err)
-		return envelope.NewError(envelope.GeneralError, e.i18n.T("globals.messages.somethingWentWrong"), nil)
+		return "", envelope.NewError(envelope.GeneralError, e.i18n.T("globals.messages.somethingWentWrong"), nil)
 	}
-	// Reload rules.
 	e.ReloadRules()
-	return nil
+	return name, nil
 }
 
 // UpdateRuleWeights updates the weights of the automation rules.
@@ -277,15 +285,19 @@ func (e *Engine) UpdateRuleWeights(weights map[int]int) error {
 	return nil
 }
 
-// UpdateRuleExecutionMode updates the execution mode for a type of rule.
-func (e *Engine) UpdateRuleExecutionMode(ruleType, mode string) error {
-	if _, err := e.q.UpdateRuleExecutionMode.Exec(ruleType, mode); err != nil {
+// UpdateRuleExecutionMode reports whether any rule switched to the requested mode.
+func (e *Engine) UpdateRuleExecutionMode(ruleType, mode string) (bool, error) {
+	res, err := e.q.UpdateRuleExecutionMode.Exec(ruleType, mode)
+	if err != nil {
 		e.lo.Error("error updating rule execution mode", "error", err)
-		return envelope.NewError(envelope.GeneralError, e.i18n.T("globals.messages.somethingWentWrong"), nil)
+		return false, envelope.NewError(envelope.GeneralError, e.i18n.T("globals.messages.somethingWentWrong"), nil)
 	}
-	// Reload rules.
+	rows, _ := res.RowsAffected()
+	if rows == 0 {
+		return false, nil
+	}
 	e.ReloadRules()
-	return nil
+	return true, nil
 }
 
 // EvaluateNewConversationRules enqueues a new conversation for rule evaluation.
@@ -302,7 +314,7 @@ func (e *Engine) EvaluateNewConversationRules(conversation cmodels.Conversation)
 	}:
 	default:
 		// Queue is full.
-		e.lo.Warn("EvaluateNewConversationRules: newConversationQ is full, unable to enqueue conversation")
+		e.lo.Error("EvaluateNewConversationRules: newConversationQ is full, unable to enqueue conversation", "conversation_uuid", conversation.UUID)
 	}
 }
 
@@ -330,7 +342,7 @@ func (e *Engine) EvaluateConversationUpdateRules(conversation cmodels.Conversati
 		previousValues: previousValues,
 	}:
 	default:
-		e.lo.Warn("EvaluateConversationUpdateRules: updateConversationQ is full, unable to enqueue conversation")
+		e.lo.Error("EvaluateConversationUpdateRules: updateConversationQ is full, unable to enqueue conversation", "conversation_uuid", conversation.UUID, "event_type", eventType)
 	}
 }
 
@@ -349,7 +361,7 @@ func (e *Engine) handleNewConversation(conversation cmodels.Conversation) {
 	e.lo.Debug("handling new conversation for automation rule evaluation", "uuid", conversation.UUID)
 	rules := e.filterRulesByType(models.RuleTypeNewConversation, "")
 	if len(rules) == 0 {
-		e.lo.Info("no rules to evaluate for new conversation rule evaluation", "uuid", conversation.UUID)
+		e.lo.Debug("no rules to evaluate for new conversation rule evaluation", "uuid", conversation.UUID)
 		return
 	}
 	e.evalConversationRules(rules, conversation, nil)
@@ -360,7 +372,7 @@ func (e *Engine) handleUpdateConversation(conversation cmodels.Conversation, eve
 	e.lo.Debug("handling update conversation for automation rule evaluation", "uuid", conversation.UUID, "event_type", eventType)
 	rules := e.filterRulesByType(models.RuleTypeConversationUpdate, eventType)
 	if len(rules) == 0 {
-		e.lo.Info("no rules to evaluate for conversation update", "uuid", conversation.UUID, "event_type", eventType)
+		e.lo.Debug("no rules to evaluate for conversation update", "uuid", conversation.UUID, "event_type", eventType)
 		return
 	}
 	e.evalConversationRules(rules, conversation, previousValues)
@@ -370,7 +382,7 @@ func (e *Engine) handleUpdateConversation(conversation cmodels.Conversation, eve
 func (e *Engine) handleTimeTrigger() {
 	rules := e.filterRulesByType(models.RuleTypeTimeTrigger, "")
 	if len(rules) == 0 {
-		e.lo.Info("no rules to evaluate for time trigger")
+		e.lo.Debug("no rules to evaluate for time trigger")
 		return
 	}
 	lookbackDays := e.timeTriggerLookbackDays
@@ -391,7 +403,7 @@ func (e *Engine) handleTimeTrigger() {
 			return
 		}
 		batch++
-		e.lo.Info("fetched conversation batch for time trigger", "batch", batch, "after_id", afterID, "count", len(refs))
+		e.lo.Debug("fetched conversation batch for time trigger", "batch", batch, "after_id", afterID, "count", len(refs))
 		if len(refs) == 0 {
 			break
 		}
@@ -459,6 +471,7 @@ func (e *Engine) queryRules() []models.Rule {
 		}
 		// Set values from DB.
 		for i := range rulesBatch {
+			rulesBatch[i].ID = rule.ID
 			rulesBatch[i].Type = rule.Type
 			rulesBatch[i].Events = rule.Events
 			rulesBatch[i].ExecutionMode = rule.ExecutionMode

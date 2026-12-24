@@ -1,0 +1,7 @@
+allowBuilds:
+  '@parcel/watcher': true
+  cypress: true
+  esbuild: true
+  vue-demi: true
+overrides:
+  '@tailwindcss/typography>postcss-selector-parser': ^6.1.6

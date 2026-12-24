@@ -5,8 +5,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"html"
+	htmltemplate "html/template"
 	"net/mail"
 	"path/filepath"
 	"regexp"
@@ -27,6 +30,7 @@ import (
 	mmodels "github.com/abhinavxd/libredesk/internal/media/models"
 	"github.com/abhinavxd/libredesk/internal/sla"
 	"github.com/abhinavxd/libredesk/internal/stringutil"
+	tmpl "github.com/abhinavxd/libredesk/internal/template"
 	umodels "github.com/abhinavxd/libredesk/internal/user/models"
 	wmodels "github.com/abhinavxd/libredesk/internal/webhook/models"
 	"github.com/jmoiron/sqlx"
@@ -37,7 +41,8 @@ import (
 const (
 	maxMessagesPerPage = 500
 	// Only allow visitor-to-contact upgrade within this window after the last continuity email.
-	upgradeWindowTTL = 7 * 24 * time.Hour
+	upgradeWindowTTL    = 7 * 24 * time.Hour
+	maxPreviousMessages = 10
 )
 
 // Matches <img ... src="URL"> and captures the URL for downstream parsing.
@@ -52,6 +57,26 @@ type fromNameVars struct {
 type fromNameAgent struct{ FirstName, LastName, FullName string }
 
 type fromNameInbox struct{ Name string }
+
+// previousMessage is one earlier message exposed to the outgoing email template. Only the body contains formatted HTML.
+type previousMessage struct {
+	SenderName  string
+	SenderEmail string
+	CreatedAt   tmpl.Time
+	IsIncoming  bool
+	Content     htmltemplate.HTML
+}
+
+type previousMessageRow struct {
+	CreatedAt   time.Time `db:"created_at"`
+	IsIncoming  bool      `db:"is_incoming"`
+	Content     string    `db:"content"`
+	TextContent string    `db:"text_content"`
+	ContentType string    `db:"content_type"`
+	FirstName   string    `db:"first_name"`
+	LastName    string    `db:"last_name"`
+	Email       string    `db:"email"`
+}
 
 // Run starts a pool of worker goroutines to handle message dispatching via inbox's channel and processes incoming messages. It scans for
 // pending outgoing messages at the specified read interval and pushes them to the outgoing queue to be sent.
@@ -118,7 +143,7 @@ func (m *Manager) IncomingMessageWorker(ctx context.Context) {
 				return
 			}
 			if _, err := m.ProcessIncomingMessage(msg); err != nil {
-				m.lo.Error("error processing incoming msg", "error", err)
+				m.lo.Error("error processing incoming message", "inbox_id", msg.InboxID, "channel", msg.Channel, "source_id", msg.SourceID.String, "error", err)
 			}
 		}
 	}
@@ -139,6 +164,12 @@ func (m *Manager) MessageSenderWorker(ctx context.Context) {
 	}
 }
 
+// GetAIConversationMessages excludes private messages, surveys and continuity emails before counting and pagination.
+func (m *Manager) GetAIConversationMessages(conversationUUID string, page, pageSize int) ([]models.Message, int, error) {
+	private := false
+	return m.getConversationMessages(conversationUUID, page, pageSize, &private, []string{models.MessageIncoming, models.MessageOutgoing}, true /** excludeCSAT **/)
+}
+
 // sendOutgoingMessage sends an outgoing message.
 func (m *Manager) sendOutgoingMessage(message models.Message) {
 	defer m.outgoingProcessingMessages.Delete(message.ID)
@@ -146,8 +177,8 @@ func (m *Manager) sendOutgoingMessage(message models.Message) {
 	// Helper function to handle errors
 	handleError := func(err error, errorMsg string) bool {
 		if err != nil {
-			m.lo.Error(errorMsg, "error", err, "message_id", message.ID)
-			m.UpdateMessageStatus(message.UUID, models.MessageStatusFailed)
+			m.lo.Error(errorMsg, "error", err, "message_id", message.ID, "message_uuid", message.UUID, "conversation_uuid", message.ConversationUUID, "inbox_id", message.InboxID)
+			m.UpdateMessageStatus(&message, models.MessageStatusFailed)
 			return true
 		}
 		return false
@@ -188,8 +219,12 @@ func (m *Manager) sendOutgoingMessage(message models.Message) {
 			return
 		}
 		outbound.From = m.emailFromAddress(inb, message, selected)
-		if len(messageArticleIDs(message.Meta)) > 0 {
-			outbound.AltContent = stringutil.HTML2TextMarkdownLinks(message.Content)
+		outbound.AltContent = stringutil.HTML2TextMarkdownLinks(message.Content)
+
+		// Emails with no subject (e.g. arrived via IMAP with an empty Subject header) are
+		// rejected by some SMTP servers. Fall back to the reference number so replies go through.
+		if outbound.Subject == "" {
+			outbound.Subject = m.formatRefMarker(message.ReferenceNumber)
 		}
 
 		// Set "In-Reply-To" and "References" headers for email threading.
@@ -206,8 +241,13 @@ func (m *Manager) sendOutgoingMessage(message models.Message) {
 		return
 	}
 
+	if errors.Is(err, livechat.ErrClientNotConnected) {
+		m.lo.Info("outgoing message stored for offline widget", "message_uuid", message.UUID, "conversation_uuid", message.ConversationUUID, "inbox_id", message.InboxID)
+	} else {
+		m.lo.Info("outgoing message accepted by channel", "message_uuid", message.UUID, "conversation_uuid", message.ConversationUUID, "inbox_id", message.InboxID, "channel", inb.Channel())
+	}
 	// Update status as sent.
-	m.UpdateMessageStatus(message.UUID, models.MessageStatusSent)
+	m.UpdateMessageStatus(&message, models.MessageStatusSent)
 
 	// Skip system user replies since we only update timestamps and SLA for human replies.
 	systemUser, err := m.userStore.GetSystemUser()
@@ -260,67 +300,46 @@ func (m *Manager) BuildTemplateData(conversationUUID string, senderID int) (map[
 		return nil, fmt.Errorf("fetching conversation: %w", err)
 	}
 
+	return m.messageTemplateData(conversation, senderID)
+}
+
+func (m *Manager) messageTemplateData(conversation models.Conversation, senderID int) (map[string]any, error) {
 	sender, err := m.userStore.GetAgentCachedOrLoad(senderID)
 	if err != nil {
 		return nil, fmt.Errorf("fetching message sender user: %w", err)
 	}
 
-	data := map[string]any{
-		"Conversation": map[string]any{
-			"ReferenceNumber": conversation.ReferenceNumber,
-			"Subject":         conversation.Subject.String,
-			"Priority":        conversation.Priority.String,
-			"UUID":            conversation.UUID,
-		},
-		// The inbox the message leaves from, so one outgoing template can sign or brand per inbox.
-		"Inbox": map[string]any{
-			"Name":    conversation.InboxName,
-			"Channel": conversation.InboxChannel,
-		},
-		"Contact": map[string]any{
-			"FirstName": conversation.Contact.FirstName,
-			"LastName":  conversation.Contact.LastName,
-			"FullName":  conversation.Contact.FullName(),
-			"Email":     conversation.Contact.Email.String,
-		},
-		"Recipient": map[string]any{
-			"FirstName": conversation.Contact.FirstName,
-			"LastName":  conversation.Contact.LastName,
-			"FullName":  conversation.Contact.FullName(),
-			"Email":     conversation.Contact.Email.String,
-		},
-		"Author": map[string]any{
-			"FirstName": sender.FirstName,
-			"LastName":  sender.LastName,
-			"FullName":  sender.FullName(),
-			"Email":     sender.Email.String,
-		},
-		// Lets templates disclose AI-composed replies, e.g. {{ if .IsAIComposed }}Composed by AI{{ end }}.
-		"IsAIComposed": sender.Type == umodels.UserTypeAIAssistant,
+	recipient := umodels.User{
+		FirstName: conversation.Contact.FirstName,
+		LastName:  conversation.Contact.LastName,
+		Email:     conversation.Contact.Email,
 	}
-
-	// For automated replies set author fields to empty strings as the recipients will see name as System.
-	if sender.IsSystemUser() {
-		data["Author"] = map[string]any{
-			"FirstName": "",
-			"LastName":  "",
-			"FullName":  "",
-			"Email":     "",
-		}
-	}
-
+	data := m.template.BuildConversationData(conversation, recipient, sender)
+	data["Recipient"] = data["Contact"]
 	return data, nil
 }
 
 func (m *Manager) RenderMessageInTemplate(channel string, message *models.Message) error {
 	switch channel {
 	case inbox.ChannelEmail:
-		data, err := m.BuildTemplateData(message.ConversationUUID, message.SenderID)
+		conversation, err := m.GetConversation(0 /** id **/, message.ConversationUUID, "" /** refNum **/)
+		if err != nil {
+			return fmt.Errorf("fetching conversation: %w", err)
+		}
+		data, err := m.messageTemplateData(conversation, message.SenderID)
 		if err != nil {
 			return err
 		}
 
 		content := m.emailTemplateContent(message, data)
+		isContinuity, _ := data["IsContinuityEmail"].(bool)
+		// A live chat can transfer to another contact after the offline scan selected the recipient.
+		if isContinuity && (message.MessageReceiverID != conversation.ContactID || len(message.To) != 1 || message.To[0] != conversation.Contact.Email.String) {
+			return errors.New("continuity email recipient changed since the offline scan")
+		}
+		if !isContinuity && m.template.DefaultOutgoingEmailTemplateContains("PreviousMessages") {
+			data["PreviousMessages"] = m.previousMessagesData(message.ConversationID, message.ID)
+		}
 		message.Content, err = m.template.RenderEmailWithTemplate(data, content)
 		if err != nil {
 			m.lo.Error("could not render email content using template", "id", message.ID, "error", err)
@@ -347,51 +366,43 @@ func (m *Manager) emailTemplateContent(message *models.Message, data map[string]
 	}
 	data["IsContinuityEmail"] = isContinuity
 	if isContinuity {
-		data["ContinuityContent"] = content
-		return "{{ .ContinuityContent }}"
+		return content
 	}
-	if references := m.emailArticleReferences(message); references != "" {
-		data["ArticleReferences"] = references
-		return content + "{{ .ArticleReferences }}"
+	return content + m.emailArticleReferences(message)
+}
+
+// previousMessagesData returns the conversation's earlier messages exchanged with the contact, newest first, with incoming reply chains removed.
+func (m *Manager) previousMessagesData(conversationID, messageID int) []previousMessage {
+	out := []previousMessage{}
+	var rows []previousMessageRow
+	if err := m.q.GetPreviousMessages.Select(&rows, conversationID, messageID, maxPreviousMessages); err != nil {
+		m.lo.Error("error fetching previous messages", "conversation_id", conversationID, "error", err)
+		return out
 	}
-	return content
+	loc := m.template.WorkspaceLocation()
+	for _, r := range rows {
+		text := strings.TrimSpace(r.TextContent)
+		if r.IsIncoming {
+			text = textWithoutQuotedReplies(models.Message{Content: r.Content, TextContent: r.TextContent, ContentType: r.ContentType})
+		}
+		if text == "" {
+			continue
+		}
+		sender := umodels.User{FirstName: r.FirstName, LastName: r.LastName}
+		out = append(out, previousMessage{
+			SenderName:  strings.TrimSpace(sender.FullName()),
+			SenderEmail: r.Email,
+			CreatedAt:   tmpl.Time{Time: r.CreatedAt.In(loc)},
+			IsIncoming:  r.IsIncoming,
+			Content:     htmltemplate.HTML(strings.ReplaceAll(html.EscapeString(text), "\n", "<br>")),
+		})
+	}
+	return out
 }
 
 // GetConversationMessages retrieves messages for a specific conversation.
 func (m *Manager) GetConversationMessages(conversationUUID string, page, pageSize int, private *bool, msgTypes []string) ([]models.Message, int, error) {
-	var (
-		messages = make([]models.Message, 0)
-		qArgs    []any
-	)
-
-	// Convert msgTypes slice to pq.StringArray for PostgreSQL
-	var typesArg any
-	if len(msgTypes) > 0 {
-		typesArg = pq.StringArray(msgTypes)
-	}
-
-	qArgs = append(qArgs, conversationUUID, private, typesArg)
-	query, pageSize, qArgs, err := m.generateMessagesQuery(m.q.GetMessages, qArgs, page, pageSize)
-	if err != nil {
-		m.lo.Error("error generating messages query", "error", err)
-		return messages, pageSize, envelope.NewError(envelope.GeneralError, m.i18n.T("globals.messages.somethingWentWrong"), nil)
-	}
-
-	tx, err := m.db.BeginTxx(context.Background(), &sql.TxOptions{
-		ReadOnly: true,
-	})
-	defer tx.Rollback()
-	if err != nil {
-		m.lo.Error("error preparing get messages query", "error", err)
-		return messages, pageSize, envelope.NewError(envelope.GeneralError, m.i18n.T("globals.messages.somethingWentWrong"), nil)
-	}
-
-	if err := tx.Select(&messages, query, qArgs...); err != nil {
-		m.lo.Error("error fetching conversations", "error", err)
-		return messages, pageSize, envelope.NewError(envelope.GeneralError, m.i18n.T("globals.messages.somethingWentWrong"), nil)
-	}
-
-	return messages, pageSize, nil
+	return m.getConversationMessages(conversationUUID, page, pageSize, private, msgTypes, false /** excludeCSAT **/)
 }
 
 // GetAllConversationMessages returns the newest messages in a conversation in chronological order, capped at limit; a non-positive limit returns them all.
@@ -422,7 +433,9 @@ func (m *Manager) GetAllConversationMessages(conversationUUID string, private *b
 func (m *Manager) GetMessage(uuid string) (models.Message, error) {
 	var message models.Message
 	if err := m.q.GetMessage.Get(&message, uuid); err != nil {
-		m.lo.Error("error fetching message", "uuid", uuid, "error", err)
+		if !errors.Is(err, sql.ErrNoRows) {
+			m.lo.Error("error fetching message", "uuid", uuid, "error", err)
+		}
 		return message, envelope.NewError(envelope.GeneralError, m.i18n.T("globals.messages.somethingWentWrong"), nil)
 	}
 
@@ -442,11 +455,11 @@ func (m *Manager) SignAttachmentURLs(attachments attachment.Attachments) {
 	}
 }
 
-// UpdateMessageStatus updates the status of a message.
-func (m *Manager) UpdateMessageStatus(messageUUID string, status string) error {
-	res, err := m.q.UpdateMessageStatus.Exec(status, messageUUID)
+// UpdateMessageStatus broadcasts the result with the identity of the queued reply.
+func (m *Manager) UpdateMessageStatus(message *models.Message, status string) error {
+	res, err := m.q.UpdateMessageStatus.Exec(status, message.UUID)
 	if err != nil {
-		m.lo.Error("error updating message status", "message_uuid", messageUUID, "error", err)
+		m.lo.Error("error updating message status", "message_uuid", message.UUID, "error", err)
 		return err
 	}
 	// The sent-onto-failed guard can make this a no-op. A status that wasn't applied must not be broadcast.
@@ -454,18 +467,23 @@ func (m *Manager) UpdateMessageStatus(messageUUID string, status string) error {
 		return nil
 	}
 
-	// Broadcast message status update to all conversation subscribers.
-	conversationUUID, _ := m.getConversationUUIDFromMessageUUID(messageUUID)
-	m.BroadcastMessageUpdate(conversationUUID, messageUUID, map[string]any{"status": status})
+	m.broadcastReplyUpdate(message, map[string]any{"status": status})
 
-	// Trigger webhook for message update.
-	if message, err := m.GetMessage(messageUUID); err != nil {
-		m.lo.Error("error fetching message for webhook event", "uuid", messageUUID, "error", err)
-	} else {
-		m.webhookStore.TriggerEvent(wmodels.EventMessageUpdated, message)
-	}
+	m.sendMessageWebhook(wmodels.EventMessageUpdated, message.UUID)
 
 	return nil
+}
+
+func (m *Manager) sendMessageWebhook(event wmodels.WebhookEvent, uuid string) {
+	if !m.webhookStore.HasSubscribers(event) {
+		return
+	}
+	message, err := m.GetMessage(uuid)
+	if err != nil {
+		m.lo.Error("error fetching message for webhook event", "uuid", uuid, "error", err)
+		return
+	}
+	m.webhookStore.TriggerEvent(event, message)
 }
 
 func (m *Manager) UpdateMessageSourceID(messageUUID, sourceID string) error {
@@ -553,24 +571,85 @@ func (m *Manager) MarkMessageAsPending(uuid string) error {
 	return nil
 }
 
-// ClearHandoffFormPending clears the handoff form flag on a message and reports whether it was set.
-func (m *Manager) ClearHandoffFormPending(messageUUID string) (bool, error) {
-	res, err := m.q.ClearMessageHandoffFormPending.Exec(messageUUID)
-	if err != nil {
-		m.lo.Error("error clearing handoff form flag", "message_uuid", messageUUID, "error", err)
-		return false, err
+// GetPendingHandoffPrompt loads the field keys requested by the assigned assistant.
+func (m *Manager) GetPendingHandoffPrompt(conv models.Conversation) (models.HandoffPrompt, error) {
+	var prompt models.HandoffPrompt
+	err := m.q.GetPendingHandoffPrompt.Get(&prompt, conv.ID, conv.AssignedUserID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return prompt, envelope.NewError(envelope.ConflictError, m.i18n.T("ai.agent.handoffFormUnavailable"), nil)
 	}
-	n, err := res.RowsAffected()
-	return n > 0, err
+	if err != nil {
+		m.lo.Error("error loading handoff prompt", "conversation_uuid", conv.UUID, "error", err)
+		return prompt, envelope.NewError(envelope.GeneralError, m.i18n.T("globals.messages.somethingWentWrong"), nil)
+	}
+	return prompt, nil
+}
+
+// SubmitHandoffForm saves the fields only if the validated prompt is still the latest public message.
+func (m *Manager) SubmitHandoffForm(conv models.Conversation, form models.ChatForm) error {
+	contactAttrs, err := jsonv2.Marshal(form.ContactAttributes)
+	if err != nil {
+		return envelope.NewError(envelope.GeneralError, m.i18n.T("globals.messages.somethingWentWrong"), nil)
+	}
+	conversationAttrs, err := jsonv2.Marshal(form.ConversationAttributes)
+	if err != nil {
+		return envelope.NewError(envelope.GeneralError, m.i18n.T("globals.messages.somethingWentWrong"), nil)
+	}
+	var saved struct {
+		CustomAttributes         json.RawMessage `db:"custom_attributes"`
+		AttributesChanged        bool            `db:"attributes_changed"`
+		ContactChanged           bool            `db:"contact_changed"`
+		ContactAttributesChanged bool            `db:"contact_attributes_changed"`
+	}
+	err = m.q.SubmitHandoffForm.Get(&saved, conv.ID, conv.ContactID, conv.AssignedUserID, conv.Contact.Type,
+		form.Name, strings.ToLower(strings.TrimSpace(form.Email)), form.Phone, form.PhoneCountryCode, contactAttrs, conversationAttrs, form.HandoffPromptID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return envelope.NewError(envelope.ConflictError, m.i18n.T("ai.agent.handoffFormUnavailable"), nil)
+	}
+	if err != nil {
+		m.lo.Error("error saving handoff form", "conversation_uuid", conv.UUID, "error", err)
+		return envelope.NewError(envelope.GeneralError, m.i18n.T("globals.messages.somethingWentWrong"), nil)
+	}
+	if len(form.ConversationAttributes) > 0 {
+		m.BroadcastConversationUpdate(conv.UUID, map[string]any{"custom_attributes": saved.CustomAttributes})
+	}
+	if saved.ContactChanged {
+		m.userStore.SendContactWebhook(wmodels.EventContactUpdated, conv.ContactID)
+	}
+	if saved.ContactAttributesChanged {
+		m.userStore.SendContactWebhook(wmodels.EventContactAttributesChanged, conv.ContactID)
+	}
+	if saved.AttributesChanged {
+		m.sendConversationWebhook(wmodels.EventConversationAttributesChanged, conv.ID, "" /** uuid **/, map[string]any{
+			"custom_attributes": saved.CustomAttributes,
+			"actor_id":          conv.ContactID,
+		})
+	}
+	return nil
+}
+
+// EvaluateHandoffFormRules runs attribute change rules. Call it after the handoff so it cannot undo an assignment made by a rule.
+func (m *Manager) EvaluateHandoffFormRules(conv models.Conversation, form models.ChatForm) {
+	actor := umodels.User{ID: conv.ContactID}
+	if len(form.ConversationAttributes) > 0 {
+		m.automation.EvaluateConversationUpdateRulesByID(conv.ID, conv.UUID, amodels.EventConversationAttributesChange, actor)
+	}
+	if len(form.ContactAttributes) > 0 {
+		m.automation.EvaluateConversationUpdateRulesByID(conv.ID, conv.UUID, amodels.EventConversationContactAttributesChange, actor)
+	}
+}
+
+// RenderStaffTemplate fills template variables in text written by staff. Returns content unchanged on any error.
+func (m *Manager) RenderStaffTemplate(conversationUUID string, senderID int, content string) string {
+	data, err := m.BuildTemplateData(conversationUUID, senderID)
+	if err != nil {
+		return content
+	}
+	return m.template.RenderString(data, content)
 }
 
 // SendPrivateNote inserts a private message in a conversation.
 func (m *Manager) SendPrivateNote(media []mmodels.Media, senderID int, conversationUUID, content string, mentions []models.MentionInput) (models.Message, error) {
-	// Best-effort render template variables before saving.
-	if data, err := m.BuildTemplateData(conversationUUID, senderID); err == nil {
-		content = m.template.RenderString(data, content)
-	}
-
 	message := models.Message{
 		ConversationUUID: conversationUUID,
 		SenderID:         senderID,
@@ -644,11 +723,6 @@ func (m *Manager) QueueReply(media []mmodels.Media, inboxID, senderID, contactID
 	}
 
 	isWhatsAppTemplate := inboxRecord.Channel == inbox.ChannelWhatsApp && extractInt(metaMap, "whatsapp_template_id") > 0
-	if !isWhatsAppTemplate {
-		if data, err := m.BuildTemplateData(conversationUUID, senderID); err == nil {
-			content = m.template.RenderString(data, content)
-		}
-	}
 
 	var (
 		sourceID    string
@@ -784,7 +858,7 @@ func (m *Manager) InsertMessageTx(tx *sqlx.Tx, message *models.Message) ([]strin
 
 	if err := tx.Stmtx(m.q.InsertMessage).Get(message, message.Type, message.Status, message.ConversationID, message.ConversationUUID, message.Content, message.TextContent, message.SenderID, message.SenderType,
 		message.Private, message.ContentType, message.SourceID, message.Meta); err != nil {
-		m.lo.Error("error inserting message in db", "error", err)
+		m.lo.Error("error inserting message in db", "inbox_id", message.InboxID, "conversation_uuid", message.ConversationUUID, "source_id", message.SourceID.String, "error", err)
 		return nil, envelope.NewError(envelope.GeneralError, m.i18n.T("globals.messages.somethingWentWrong"), nil)
 	}
 
@@ -796,7 +870,9 @@ func (m *Manager) InsertMessageTx(tx *sqlx.Tx, message *models.Message) ([]strin
 
 // AfterMessageInsert runs the post-commit side effects of a message insert: participant, last message and broadcast.
 func (m *Manager) AfterMessageInsert(message *models.Message, inlineUUIDs []string) {
-	// Add this user as a participant if not already present.
+	if message.Type == models.MessageIncoming {
+		m.lo.Info("incoming message stored", "message_uuid", message.UUID, "conversation_uuid", message.ConversationUUID, "inbox_id", message.InboxID, "source_id", message.SourceID.String)
+	}
 	m.addConversationParticipant(message.SenderID, message.ConversationUUID)
 
 	// Skip updating last_message and broadcasting for continuity emails.
@@ -982,6 +1058,14 @@ func (m *Manager) getMessageActivityContent(activityType, newValue, actorName st
 // conversations, and creates a new conversation if necessary. It also
 // inserts the message, uploads any attachments, and queues the conversation evaluation of automation rules.
 func (m *Manager) ProcessIncomingMessage(in models.IncomingMessage) (models.Message, error) {
+	// Two workers can receive the same email before either saves it in the database.
+	if id := in.SourceID.String; id != "" {
+		if _, loaded := m.incomingProcessingMessages.LoadOrStore(id, struct{}{}); loaded {
+			return models.Message{}, nil
+		}
+		defer m.incomingProcessingMessages.Delete(id)
+	}
+
 	// Return early if this message already exists (same source ID).
 	dupConvID, err := m.messageExistsBySourceID([]string{in.SourceID.String})
 	if err != nil && err != errConversationNotFound {
@@ -1005,7 +1089,11 @@ func (m *Manager) ProcessIncomingMessage(in models.IncomingMessage) (models.Mess
 			Email:     in.Contact.Email,
 			Type:      umodels.UserTypeContact,
 		}
-		if err := m.userStore.ResolveContact(&user, umodels.ContactSync); err != nil {
+		policy := umodels.ContactSync
+		if in.ContactFromHeader {
+			policy = umodels.ContactReuse
+		}
+		if err := m.userStore.ResolveContact(&user, policy); err != nil {
 			m.lo.Error("error creating contact for incoming message", "message_source_id", in.SourceID.String, "error", err)
 			return models.Message{}, fmt.Errorf("creating contact: %w", err)
 		}
@@ -1037,7 +1125,7 @@ func (m *Manager) ProcessIncomingMessage(in models.IncomingMessage) (models.Mess
 
 	// Upload message attachments. On failure, delete the conversation if it was just created for this message.
 	if upErr := m.uploadMessageAttachments(&msg); upErr != nil {
-		m.lo.Error("error uploading message attachments", "message_source_id", in.SourceID.String, "error", upErr)
+		m.deleteUploadedMedia(msg.Media)
 		if isNewConversation && conversationUUID != "" {
 			m.lo.Info("deleting conversation as message attachment upload failed", "conversation_uuid", conversationUUID, "message_source_id", in.SourceID.String)
 			if err := m.DeleteConversation(conversationUUID); err != nil {
@@ -1049,7 +1137,8 @@ func (m *Manager) ProcessIncomingMessage(in models.IncomingMessage) (models.Mess
 
 	// Insert message. On failure, delete the conversation if it was just created for this message.
 	if err = m.InsertMessage(&msg); err != nil {
-		m.lo.Error("error inserting incoming message", "message_source_id", in.SourceID.String, "conversation_uuid", conversationUUID, "is_new", isNewConversation, "error", err)
+		// The source keeps redelivering a message that never got saved, so its files must not stay behind.
+		m.deleteUploadedMedia(msg.Media)
 		if isNewConversation && conversationUUID != "" {
 			if delErr := m.DeleteConversation(conversationUUID); delErr != nil {
 				return models.Message{}, fmt.Errorf("deleting conversation after message insert failure: %w", delErr)
@@ -1119,6 +1208,10 @@ func (m *Manager) resolveByPlusAddress(in *models.IncomingMessage) (senderID, co
 	if !strings.EqualFold(conversation.Contact.Email.String, in.Contact.Email.String) {
 		return 0, conversationID, conversationUUID, nil
 	}
+	// An address taken from a configured header does not prove ownership, so the visitor stays the sender without an upgrade.
+	if in.ContactFromHeader {
+		return senderID, conversationID, conversationUUID, nil
+	}
 
 	user, contactErr := m.userStore.Get(0, in.Contact.Email.String, []string{umodels.UserTypeContact})
 	if contactErr == nil {
@@ -1137,15 +1230,21 @@ func (m *Manager) resolveByPlusAddress(in *models.IncomingMessage) (senderID, co
 		return 0, conversationID, conversationUUID, nil
 	}
 
-	// Upgrade visitor as no contact exist with this email.
-	if err := m.userStore.UpgradeVisitorToContact(conversation.Contact.ID); err != nil {
+	upgraded, err := m.userStore.UpgradeVisitorToContact(conversation.Contact.ID, in.Contact.Email.String)
+	if err != nil {
 		return 0, 0, "", fmt.Errorf("upgrading visitor to contact: %w", err)
+	}
+	if !upgraded {
+		return 0, conversationID, conversationUUID, nil
 	}
 
 	m.lo.Debug("upgraded visitor to contact", "conversation_uuid", conversation.UUID, "contact_id", conversation.Contact.ID)
 
 	// Notify conversation subscribers that the contact type has changed.
 	m.BroadcastContactUpdate(conversation.ContactID, map[string]any{"type": umodels.UserTypeContact})
+	m.BroadcastConversationToWidget(conversation.UUID, conversation.ContactID, conversation.InboxID, map[string]any{
+		"contact_type": umodels.UserTypeContact,
+	})
 
 	return senderID, conversationID, conversationUUID, nil
 }
@@ -1229,18 +1328,21 @@ func (m *Manager) MessageExists(messageID string) (bool, error) {
 	return true, nil
 }
 
+// AdvanceWhatsAppWindowForMessage detects duplicates but only updates the reply window for enabled contacts.
 func (m *Manager) AdvanceWhatsAppWindowForMessage(messageID string, inboundAt time.Time) (bool, error) {
-	conversationID, err := m.messageExistsBySourceID([]string{messageID})
-	if errors.Is(err, errConversationNotFound) {
+	var conversationID int
+	var enabled bool
+	err := m.q.GetWhatsAppInboundMessage.QueryRow(messageID).Scan(&conversationID, &enabled)
+	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	if err := m.UpdateConversationLastInboundAt(conversationID, inboundAt); err != nil {
-		return true, err
+	if !enabled {
+		return true, nil
 	}
-	return true, nil
+	return true, m.UpdateConversationLastInboundAt(conversationID, inboundAt)
 }
 
 // EnqueueIncoming enqueues an incoming message for inserting in db.
@@ -1565,6 +1667,20 @@ func (m *Manager) getOutgoingProcessingConversationIDs() []int {
 	return out
 }
 
+// deleteUploadedMedia removes attachment files and their thumbnails uploaded for a message that was not saved.
+func (m *Manager) deleteUploadedMedia(media []mmodels.Media) {
+	for _, md := range media {
+		if err := m.mediaStore.Delete(md.UUID); err != nil {
+			m.lo.Error("error deleting media of unsaved message", "media_uuid", md.UUID, "error", err)
+		}
+		if strings.HasPrefix(md.ContentType, "image/") {
+			if err := m.mediaStore.Delete(image.ThumbPrefix + md.UUID); err != nil {
+				m.lo.Error("error deleting thumbnail of unsaved message", "media_uuid", md.UUID, "error", err)
+			}
+		}
+	}
+}
+
 // uploadThumbnailForMedia prepares and uploads a thumbnail for an image attachment.
 func (m *Manager) uploadThumbnailForMedia(media mmodels.Media, content []byte) error {
 	// Create a reader from the content
@@ -1640,37 +1756,42 @@ func (m *Manager) ProcessIncomingMessageHooks(message models.Message, isNewConve
 		}
 	}
 
-	// Create SLA event for next response if a SLA is applied and has next response time set, subsequent agent replies will mark this event as met.
-	// This cycle continues for next response time SLA metric.
-	conversation, err := m.GetConversation(0, conversationUUID, "")
+	conversation, err := m.GetConversation(0 /** id **/, conversationUUID, "" /** refNum **/)
 	if err != nil {
 		m.lo.Error("error fetching conversation for incoming message hooks", "conversation_uuid", conversationUUID, "error", err)
-	} else {
-		// Trigger automations on incoming message event.
-		m.automation.EvaluateConversationUpdateRules(conversation, amodels.EventConversationMessageIncoming, previousValues, umodels.User{ID: conversation.ContactID})
+		return nil
+	}
+	if conversation.SLAPolicyID.Int != 0 {
+		conversation = m.startNextResponseCycle(conversation)
+	}
+	m.automation.EvaluateConversationUpdateRules(conversation, amodels.EventConversationMessageIncoming, previousValues, umodels.User{ID: conversation.ContactID})
+	go m.NotifyNewReply(conversation, message, reopened)
 
-		go m.NotifyNewReply(conversation, message, reopened)
-
-		// If assigned to an AI assistant, let it respond to this inbound customer message.
-		if m.aiAgent != nil && conversation.AssignedUserID.Valid {
-			m.aiAgent.HandleConversationEvent(conversation.ID, conversation.AssignedUserID.Int)
-		}
-
-		if conversation.SLAPolicyID.Int == 0 {
-			m.lo.Info("no SLA policy applied to conversation, skipping next response SLA event creation")
-			return nil
-		}
-		if deadline, err := m.slaStore.CreateNextResponseSLAEvent(conversation.ID, conversation.AppliedSLAID.Int, conversation.SLAPolicyID.Int, conversation.AssignedTeamID.Int); err != nil && !errors.Is(err, sla.ErrUnmetSLAEventAlreadyExists) {
-			m.lo.Error("error creating next response SLA event", "conversation_id", conversation.ID, "error", err)
-		} else if !deadline.IsZero() {
-			m.lo.Info("next response SLA event created for conversation", "conversation_id", conversation.ID, "deadline", deadline, "sla_policy_id", conversation.SLAPolicyID.Int)
-			m.BroadcastConversationUpdate(conversationUUID, map[string]any{
-				"next_response_deadline_at": deadline.Format(time.RFC3339),
-				"next_response_met_at":      nil,
-			})
-		}
+	if m.aiAgent != nil && conversation.AssignedUserID.Valid {
+		m.aiAgent.HandleConversationEvent(conversation.ID, conversation.AssignedUserID.Int)
 	}
 	return nil
+}
+
+// startNextResponseCycle refreshes both deadlines before reply notifications and automations read them.
+func (m *Manager) startNextResponseCycle(conversation models.Conversation) models.Conversation {
+	deadline, err := m.slaStore.CreateNextResponseSLAEvent(conversation.ID, conversation.AppliedSLAID.Int, conversation.SLAPolicyID.Int, conversation.AssignedTeamID.Int)
+	if err != nil && !errors.Is(err, sla.ErrUnmetSLAEventAlreadyExists) {
+		m.lo.Error("error creating next response SLA event", "conversation_id", conversation.ID, "error", err)
+		return conversation
+	}
+	if !deadline.IsZero() {
+		m.BroadcastConversationUpdate(conversation.UUID, map[string]any{
+			"next_response_deadline_at": deadline.Format(time.RFC3339),
+			"next_response_met_at":      nil,
+		})
+	}
+	updated, err := m.GetConversation(conversation.ID, "" /** uuid **/, "" /** refNum **/)
+	if err != nil {
+		m.lo.Error("error refreshing reply deadlines", "conversation_id", conversation.ID, "error", err)
+		return conversation
+	}
+	return updated
 }
 
 // broadcastMessageToWidgetClients sends a message to widget clients if the conversation belongs to a livechat inbox.
@@ -1829,4 +1950,39 @@ func (m *Manager) resolveSendFrom(conversationUUID string, inboxRecord imodels.I
 		return normalized, nil
 	}
 	return sendable[0], nil
+}
+
+func (m *Manager) getConversationMessages(conversationUUID string, page, pageSize int, private *bool, msgTypes []string, excludeCSAT bool) ([]models.Message, int, error) {
+	var (
+		messages = make([]models.Message, 0)
+		qArgs    []any
+	)
+
+	var typesArg any
+	if len(msgTypes) > 0 {
+		typesArg = pq.StringArray(msgTypes)
+	}
+
+	qArgs = append(qArgs, conversationUUID, private, typesArg, excludeCSAT)
+	query, pageSize, qArgs, err := m.generateMessagesQuery(m.q.GetMessages, qArgs, page, pageSize)
+	if err != nil {
+		m.lo.Error("error generating messages query", "error", err)
+		return messages, pageSize, envelope.NewError(envelope.GeneralError, m.i18n.T("globals.messages.somethingWentWrong"), nil)
+	}
+
+	tx, err := m.db.BeginTxx(context.Background(), &sql.TxOptions{
+		ReadOnly: true,
+	})
+	defer tx.Rollback()
+	if err != nil {
+		m.lo.Error("error preparing get messages query", "error", err)
+		return messages, pageSize, envelope.NewError(envelope.GeneralError, m.i18n.T("globals.messages.somethingWentWrong"), nil)
+	}
+
+	if err := tx.Select(&messages, query, qArgs...); err != nil {
+		m.lo.Error("error fetching conversations", "error", err)
+		return messages, pageSize, envelope.NewError(envelope.GeneralError, m.i18n.T("globals.messages.somethingWentWrong"), nil)
+	}
+
+	return messages, pageSize, nil
 }

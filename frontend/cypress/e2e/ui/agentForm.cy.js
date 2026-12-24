@@ -14,8 +14,10 @@ const filterList = (text) => cy.get('input[placeholder="Search"]').clear().type(
 
 // Typing narrows the SelectTag combobox list, which is capped at 200 entries.
 const pickTag = (placeholder, optionText) => {
-  cy.get(`input[placeholder="${placeholder}"]`).click().type(optionText)
+  cy.get(`input[aria-label="${placeholder}"]`).click()
+  cy.get(`input[aria-label="${placeholder}"]`).type(optionText)
   cy.get('[role="option"]').contains(optionText).click()
+  cy.get(`input[aria-label="${placeholder}"]`).should('have.attr', 'placeholder', '')
 }
 
 const fieldBlock = (label) => cy.contains('label', label).parent()
@@ -78,7 +80,7 @@ describe('Agent form', () => {
     cy.get('input[name="email"]').should('have.value', agentEmail)
     fieldBlock('Teams').should('contain', teamName)
     fieldBlock('Roles').should('contain', roleName)
-    cy.get('button[role="checkbox"]').should('have.attr', 'data-state', 'checked')
+    cy.switchField('Enabled').should('have.attr', 'aria-checked', 'true')
     cy.get('input[name="new_password"]').should('have.value', '')
   })
 

@@ -8,16 +8,6 @@
       <span>{{ $t('admin.inbox.whatsapp.tokenInvalid') }}</span>
     </div>
 
-    <FormField v-slot="{ componentField }" name="name">
-      <FormItem>
-        <FormLabel>{{ $t('globals.terms.name') }}</FormLabel>
-        <FormControl>
-          <Input type="text" placeholder="" v-bind="componentField" />
-        </FormControl>
-        <FormMessage />
-      </FormItem>
-    </FormField>
-
     <FormField v-slot="{ componentField, handleChange }" name="enabled">
       <FormItem>
         <SwitchField
@@ -25,6 +15,16 @@
           :checked="componentField.modelValue"
           @update:checked="handleChange"
         />
+      </FormItem>
+    </FormField>
+
+    <FormField v-slot="{ componentField }" name="name">
+      <FormItem>
+        <FormLabel>{{ $t('globals.terms.name') }}</FormLabel>
+        <FormControl>
+          <Input type="text" placeholder="" v-bind="componentField" />
+        </FormControl>
+        <FormMessage />
       </FormItem>
     </FormField>
 
@@ -41,20 +41,14 @@
 
     <FormField v-slot="{ componentField, handleChange }" name="csat_enabled">
       <FormItem>
-        <SwitchField
-          :title="$t('admin.inbox.csatSurveys')"
-          :description="$t('admin.inbox.csatSurveys.description_1')"
+        <InboxCSATSwitch
           :checked="componentField.modelValue"
           @update:checked="handleChange"
         />
       </FormItem>
-      <p class="!mt-2 text-muted-foreground text-sm flex items-start gap-1.5">
-        <Lightbulb class="size-4 mt-0.5 shrink-0" />
-        <span>{{ $t('admin.inbox.csatSurveys.description_3') }}</span>
-      </p>
     </FormField>
 
-    <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+    <div class="max-w-xl">
       <FormField v-slot="{ componentField }" name="reopen_window_hours">
         <FormItem>
           <FormLabel>{{ $t('admin.inbox.whatsapp.reopenWindow') }}</FormLabel>
@@ -71,8 +65,8 @@
 
     <div v-show="csatEnabled" class="box p-4 space-y-4">
       <div>
-        <h3 class="font-semibold">{{ $t('globals.terms.csatSurveyTemplate') }}</h3>
-        <p class="!mt-1 text-sm text-muted-foreground flex items-start gap-1.5">
+        <h3 class="ui-heading">{{ $t('globals.terms.csatSurveyTemplate') }}</h3>
+        <p class="!mt-1 ui-description flex items-start gap-1.5">
           <Lightbulb class="size-4 mt-0.5 shrink-0" />
           <span>{{ $t('admin.inbox.whatsapp.csatTemplate.description') }}</span>
         </p>
@@ -91,7 +85,7 @@
         </FormItem>
       </FormField>
 
-      <div class="grid grid-cols-2 gap-4">
+      <FormGrid>
         <FormField v-slot="{ componentField }" name="config.csat_template_button_text">
           <FormItem>
             <FormLabel>{{ $t('globals.terms.buttonText') }}</FormLabel>
@@ -115,12 +109,12 @@
             <FormMessage />
           </FormItem>
         </FormField>
-      </div>
+      </FormGrid>
     </div>
 
     <div class="box p-4 space-y-4">
-      <h3 class="font-semibold">{{ $t('admin.inbox.whatsapp.metaCredentials') }}</h3>
-      <div class="grid grid-cols-2 gap-4">
+      <h3 class="ui-heading">{{ $t('admin.inbox.whatsapp.metaCredentials') }}</h3>
+      <FormGrid>
         <FormField v-slot="{ componentField }" name="config.phone_number_id">
           <FormItem>
             <FormLabel>{{ $t('globals.terms.phoneNumberID') }}</FormLabel>
@@ -143,9 +137,9 @@
             <FormMessage />
           </FormItem>
         </FormField>
-      </div>
+      </FormGrid>
 
-      <div class="grid grid-cols-2 gap-4">
+      <FormGrid>
         <FormField v-slot="{ componentField }" name="config.access_token">
           <FormItem>
             <FormLabel>{{ $t('globals.terms.accessToken') }}</FormLabel>
@@ -171,9 +165,9 @@
             <FormMessage />
           </FormItem>
         </FormField>
-      </div>
+      </FormGrid>
 
-      <div class="grid grid-cols-2 gap-4">
+      <div class="max-w-xl">
         <FormField v-slot="{ componentField }" name="config.api_version">
           <FormItem>
             <FormLabel>{{ $t('globals.terms.apiVersion') }}</FormLabel>
@@ -187,13 +181,13 @@
     </div>
 
     <div class="box p-4 space-y-4">
-      <h3 class="font-semibold">{{ $t('globals.terms.webhook', 1) }}</h3>
-      <p class="text-sm text-muted-foreground flex items-start gap-1.5">
+      <h3 class="ui-heading">{{ $t('globals.terms.webhook', 1) }}</h3>
+      <p v-if="webhookURL" class="ui-description flex items-start gap-1.5">
         <Lightbulb class="size-4 mt-0.5 shrink-0" />
         <span>{{ $t('admin.inbox.whatsapp.webhook.description') }}</span>
       </p>
 
-      <div class="grid grid-cols-2 gap-4">
+      <div class="max-w-xl">
         <FormField v-slot="{ componentField }" name="config.webhook_verify_token">
           <FormItem>
             <FormLabel>{{ $t('globals.terms.webhookVerifyToken') }}</FormLabel>
@@ -207,15 +201,15 @@
           </FormItem>
         </FormField>
 
-        <div class="space-y-2">
-          <Label class="text-muted-foreground">{{ $t('globals.terms.callbackURL') }}</Label>
-          <div v-if="webhookURL" class="flex items-center gap-2">
-            <Input :model-value="webhookURL" readonly class="font-mono text-xs" />
-            <CopyButton :text="webhookURL" />
-          </div>
-          <p v-else class="text-sm text-muted-foreground">
-            {{ $t('admin.inbox.whatsapp.webhookURL.afterSave') }}
-          </p>
+        <div v-if="webhookURL" class="space-y-2">
+          <Label for="whatsapp-callback-url" class="text-muted-foreground">{{
+            $t('globals.terms.callbackURL')
+          }}</Label>
+          <CopyInput
+            id="whatsapp-callback-url"
+            :model-value="webhookURL"
+            class="font-mono text-xs"
+          />
         </div>
       </div>
     </div>
@@ -227,6 +221,7 @@
 </template>
 
 <script setup>
+import FormGrid from '@shared-ui/components/FormGrid.vue'
 import { watch, computed } from 'vue'
 import { useForm } from 'vee-validate'
 import { toTypedSchema } from '@vee-validate/zod'
@@ -250,8 +245,9 @@ import ComboBox from '@shared-ui/components/ui/combobox/ComboBox.vue'
 import { WHATSAPP_TEMPLATE_LANGUAGES } from '@main/features/admin/whatsapp/whatsappLanguages.js'
 import { Textarea } from '@shared-ui/components/ui/textarea/index.js'
 import SwitchField from '@shared-ui/components/SwitchField.vue'
+import InboxCSATSwitch from './InboxCSATSwitch.vue'
 import { Button } from '@shared-ui/components/ui/button/index.js'
-import CopyButton from '@/components/button/CopyButton.vue'
+import CopyInput from '@/components/CopyInput.vue'
 import { Lightbulb, TriangleAlert } from 'lucide-vue-next'
 import { useI18n } from 'vue-i18n'
 

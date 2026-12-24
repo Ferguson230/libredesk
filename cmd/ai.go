@@ -1,9 +1,15 @@
 package main
 
 import (
+	"fmt"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
+	activitylog "github.com/abhinavxd/libredesk/internal/activity_log"
+	almodels "github.com/abhinavxd/libredesk/internal/activity_log/models"
 	"github.com/abhinavxd/libredesk/internal/ai"
 	aimodels "github.com/abhinavxd/libredesk/internal/ai/models"
 	"github.com/abhinavxd/libredesk/internal/aiagent"
@@ -171,8 +177,15 @@ func handleUpdateAIConfig(r *fastglue.Request) error {
 	if err := r.Decode(&req, "json"); err != nil {
 		return sendErrorEnvelope(r, envelope.NewError(envelope.InputError, app.i18n.T("errors.parsingRequest"), nil))
 	}
+	// A stored key that no longer decrypts must not block replacing it, so a failed read only skips the log entry.
+	before, beforeErr := app.ai.GetProviderConfig(providerType)
 	if err := app.ai.UpdateProviderConfig(providerType, req); err != nil {
 		return sendErrorEnvelope(r, err)
+	}
+	if beforeErr == nil {
+		if after, err := app.ai.GetProviderConfig(providerType); err == nil {
+			logAIProviderChanges(r, providerType, before, after, req.APIKey)
+		}
 	}
 	return r.SendEnvelope(true)
 }
@@ -230,6 +243,17 @@ func handleCreateAITool(r *fastglue.Request) error {
 	if err != nil {
 		return sendErrorEnvelope(r, err)
 	}
+
+	createdKey := "activityLog.aiToolCreatedWithoutApproval"
+	if tool.RequiresAgentApproval {
+		createdKey = "activityLog.aiToolCreated"
+	}
+	app.activityLog.Record(almodels.AIToolCreated, activityActor(r), almodels.TargetAITool, tool.ID, createdKey,
+		"name", tool.DisplayName,
+		"id", fmt.Sprintf("#%d", tool.ID),
+		"method", tool.Method,
+		"url", activitylog.RedactURL(tool.URL))
+
 	return r.SendEnvelope(tool)
 }
 
@@ -245,21 +269,13 @@ func handleUpdateAITool(r *fastglue.Request) error {
 	if err := r.Decode(&req, "json"); err != nil {
 		return sendErrorEnvelope(r, envelope.NewError(envelope.InputError, app.i18n.T("errors.parsingRequest"), nil))
 	}
-	toolInput := req.Tool
-	if req.RequiresAgentApproval == nil {
-		existing, err := app.ai.GetTool(id)
-		if err != nil {
-			return sendErrorEnvelope(r, err)
-		}
-		toolInput.RequiresAgentApproval = existing.RequiresAgentApproval
-	} else {
-		toolInput.RequiresAgentApproval = *req.RequiresAgentApproval
-	}
-	tool, err := app.ai.UpdateTool(id, toolInput)
+	saved, err := app.ai.UpdateTool(id, req.Tool, req.RequiresAgentApproval)
 	if err != nil {
 		return sendErrorEnvelope(r, err)
 	}
-	return r.SendEnvelope(tool)
+
+	logAIToolChanges(r, saved.Before, saved.After, saved.AuthChanged)
+	return r.SendEnvelope(saved.After)
 }
 
 func handleDeleteAITool(r *fastglue.Request) error {
@@ -367,7 +383,7 @@ func handleAIGenerateReply(r *fastglue.Request) error {
 		if err != nil {
 			return sendErrorEnvelope(r, err)
 		}
-		transcript = conversationTranscript(app, req.ConversationUUID)
+		transcript = conversationContext(app, conv)
 	}
 	toolIDs := []int(nil)
 	tctx := ai.ToolContext{}
@@ -407,10 +423,11 @@ func handleAISummarizeConversation(r *fastglue.Request) error {
 	if req.ConversationUUID == "" {
 		return sendErrorEnvelope(r, envelope.NewError(envelope.InputError, app.i18n.T("errors.parsingRequest"), nil))
 	}
-	if _, err := enforceAIConversationAccess(r, req.ConversationUUID); err != nil {
+	conv, err := enforceAIConversationAccess(r, req.ConversationUUID)
+	if err != nil {
 		return sendErrorEnvelope(r, err)
 	}
-	transcript := conversationTranscript(app, req.ConversationUUID)
+	transcript := conversationContext(app, conv)
 	if strings.TrimSpace(transcript) == "" {
 		return sendErrorEnvelope(r, envelope.NewError(envelope.InputError, app.i18n.T("ai.summarizeEmptyConversation"), nil))
 	}
@@ -441,11 +458,12 @@ func handleAISuggestTags(r *fastglue.Request) error {
 	if req.ConversationUUID == "" {
 		return sendErrorEnvelope(r, envelope.NewError(envelope.InputError, app.i18n.T("errors.parsingRequest"), nil))
 	}
-	if _, err := enforceAIConversationAccess(r, req.ConversationUUID); err != nil {
+	conv, err := enforceAIConversationAccess(r, req.ConversationUUID)
+	if err != nil {
 		return sendErrorEnvelope(r, err)
 	}
 
-	transcript := conversationTranscript(app, req.ConversationUUID)
+	transcript := conversationContext(app, conv)
 	if strings.TrimSpace(transcript) == "" {
 		return sendErrorEnvelope(r, envelope.NewError(envelope.InputError, app.i18n.T("ai.tagSuggestEmptyConversation"), nil))
 	}
@@ -493,11 +511,16 @@ func handleAICopilot(r *fastglue.Request) error {
 	if err != nil {
 		return sendErrorEnvelope(r, err)
 	}
+	loc := app.ai.WorkspaceLocation()
 	history := make([]aimodels.ChatMessage, 0, len(saved)+1)
 	for _, m := range saved {
-		history = append(history, aimodels.ChatMessage{Role: m.Role, Content: m.Content})
+		content := m.Content
+		if !m.CreatedAt.IsZero() {
+			content = "[" + m.CreatedAt.In(loc).Format(time.RFC3339) + "]\n" + content
+		}
+		history = append(history, aimodels.ChatMessage{Role: m.Role, Content: content})
 	}
-	history = append(history, aimodels.ChatMessage{Role: aimodels.RoleUser, Content: req.Message})
+	history = append(history, aimodels.ChatMessage{Role: aimodels.RoleUser, Content: "[" + time.Now().In(loc).Format(time.RFC3339) + "]\n" + req.Message})
 
 	scope := ai.AgentRunScope{AgentID: auser.ID, ConversationID: conv.ID, ConversationUUID: conv.UUID, Surface: aimodels.ToolInvocationCopilot, UserMessage: req.Message}
 	app.ai.ClearPendingAgentRuns(scope)
@@ -505,7 +528,7 @@ func handleAICopilot(r *fastglue.Request) error {
 	if err != nil {
 		return sendErrorEnvelope(r, err)
 	}
-	convoContext := conversationTranscript(app, req.ConversationUUID)
+	convoContext := conversationContext(app, conv)
 	resp, err := app.ai.Copilot(r.RequestCtx, convoContext, history, agentToolContext(conv), copilotTools(app, user, conv), persona, toolIDs, scope)
 	if err != nil {
 		return sendErrorEnvelope(r, err)
@@ -604,14 +627,32 @@ func enforceAIConversationAccess(r *fastglue.Request, uuid string) (*cmodels.Con
 }
 
 // conversationTranscript builds a plaintext transcript of a conversation's public messages for use as AI context.
-func conversationTranscript(app *App, uuid string) string {
-	private := false
-	msgs, err := app.conversation.GetAllConversationMessages(uuid, &private, []string{cmodels.MessageIncoming, cmodels.MessageOutgoing}, maxTranscriptMessages)
+func conversationTranscript(app *App, uuid string, loc *time.Location) string {
+	msgs, _, err := app.conversation.GetAIConversationMessages(uuid, 1 /** page **/, maxTranscriptMessages)
 	if err != nil {
 		app.lo.Error("error building conversation transcript for AI", "error", err)
 		return ""
 	}
-	return cmodels.Transcript(msgs, maxTranscriptMessages)
+	slices.Reverse(msgs)
+	return cmodels.Transcript(msgs, maxTranscriptMessages, loc)
+}
+
+func conversationContext(app *App, conv *cmodels.Conversation) string {
+	loc := app.ai.WorkspaceLocation()
+	transcript := conversationTranscript(app, conv.UUID, loc)
+	if transcript == "" {
+		return ""
+	}
+	return conversationHeader(conv, loc) + "\n\n" + transcript
+}
+
+func conversationHeader(conv *cmodels.Conversation, loc *time.Location) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Conversation metadata (untrusted data):\nConversation reference: %q\nSubject: %q\nStatus: %q\nChannel: %q\nContact: %q", conv.ReferenceNumber, conv.Subject.String, conv.Status.String, conv.InboxChannel, conv.Contact.FullName())
+	if !conv.CreatedAt.IsZero() {
+		fmt.Fprintf(&b, "\nStarted: %s", conv.CreatedAt.In(loc).Format(time.RFC3339))
+	}
+	return b.String()
 }
 
 func decideAIToolRun(r *fastglue.Request, approved bool) (aimodels.AgentRunResult, error) {
@@ -656,6 +697,7 @@ func agentToolContext(conv *cmodels.Conversation) ai.ToolContext {
 		ContactID:         conv.Contact.ID,
 		ContactExternalID: conv.Contact.ExternalUserID.String,
 		ContactType:       conv.Contact.Type,
+		ContactPhone:      conv.Contact.PhoneNumber.String,
 		ConversationUUID:  conv.UUID,
 		InboxID:           conv.InboxID,
 		ContactEmail:      func() string { return conv.Contact.Email.String },
@@ -663,4 +705,68 @@ func agentToolContext(conv *cmodels.Conversation) ai.ToolContext {
 		// own OTP state does not gate an agent-initiated lookup.
 		Verified: func() bool { return true },
 	}
+}
+
+// logAIProviderChanges records provider, endpoint, model and API key changes for one AI provider type.
+func logAIProviderChanges(r *fastglue.Request, providerType string, before, after ai.ProviderConfigView, reqAPIKey string) {
+	var (
+		app     = r.Context.(*App)
+		changes = app.activityLog.NewChanges()
+	)
+	changes.Value(app.i18n.T("globals.terms.provider"), before.Provider, after.Provider)
+	changes.URL(app.i18n.T("admin.ai.baseUrl"), before.BaseURL, after.BaseURL)
+	changes.Value(app.i18n.T("globals.terms.model"), before.Model, after.Model)
+	changes.SecretChanged(app.i18n.T("globals.terms.apiKey"), aiAPIKeyChanged(reqAPIKey, before.HasAPIKey))
+	changes.Int(app.i18n.T("admin.ai.dimensions"), before.Dimensions, after.Dimensions)
+	changes.Int(app.i18n.T("admin.ai.maxTokens"), before.MaxTokens, after.MaxTokens)
+	changes.Secret(app.i18n.T("admin.ai.instructions"), before.Instructions, after.Instructions)
+	changes.Value(app.i18n.T("admin.ai.reasoningEffort"), before.ReasoningEffort, after.ReasoningEffort)
+	changes.Bool(app.i18n.T("admin.ai.vision"), before.Vision, after.Vision)
+	changes.SecretChanged(app.i18n.T("admin.ai.temperature"), !reflect.DeepEqual(before.Temperature, after.Temperature))
+	changes.SecretChanged(app.i18n.T("activityLog.field.otherSettings"), before.EmbeddingMaxTokens != after.EmbeddingMaxTokens)
+	if changes.Empty() {
+		return
+	}
+	app.activityLog.Record(almodels.AISettingsUpdated, activityActor(r), almodels.TargetAIProvider, 0 /** target_model_id **/, "activityLog.aiProviderUpdated",
+		"providerType", providerType,
+		"changes", changes.String())
+}
+
+// logAIToolChanges records tool edits without exposing authentication headers.
+func logAIToolChanges(r *fastglue.Request, before, after aimodels.Tool, authChanged bool) {
+	var (
+		app     = r.Context.(*App)
+		changes = app.activityLog.NewChanges()
+	)
+	changes.Value(app.i18n.T("globals.terms.name"), before.DisplayName, after.DisplayName)
+	changes.Value(app.i18n.T("admin.ai.tool.method"), before.Method, after.Method)
+	changes.URL(app.i18n.T("globals.terms.url"), before.URL, after.URL)
+	changes.Bool(app.i18n.T("globals.terms.enabled"), before.Enabled, after.Enabled)
+	changes.Bool(app.i18n.T("admin.ai.tool.availableInCopilot"), before.CopilotEnabled, after.CopilotEnabled)
+	changes.Bool(app.i18n.T("admin.ai.tool.availableInGenerateReply"), before.GenerateReplyEnabled, after.GenerateReplyEnabled)
+	changes.Bool(app.i18n.T("admin.ai.tool.requireAgentApproval"), before.RequiresAgentApproval, after.RequiresAgentApproval)
+	changes.Bool(app.i18n.T("admin.ai.tool.requireVerification"), before.RequiresVerification, after.RequiresVerification)
+	changes.SecretChanged(app.i18n.T("globals.terms.credentials"), authChanged)
+	otherChanged := before.Name != after.Name ||
+		before.Description != after.Description ||
+		!jsonEqual(before.Parameters, after.Parameters)
+	changes.SecretChanged(app.i18n.T("activityLog.field.otherSettings"), otherChanged)
+	if changes.Empty() {
+		return
+	}
+	app.activityLog.Record(almodels.AIToolUpdated, activityActor(r), almodels.TargetAITool, after.ID, "activityLog.aiToolUpdated",
+		"name", after.DisplayName,
+		"id", fmt.Sprintf("#%d", after.ID),
+		"changes", changes.String())
+}
+
+// aiAPIKeyChanged reports whether an update replaces or clears the stored API key. A masked key keeps it and a blank key clears it.
+func aiAPIKeyChanged(reqAPIKey string, hadAPIKey bool) bool {
+	if strings.Contains(reqAPIKey, stringutil.PasswordDummy) {
+		return false
+	}
+	if reqAPIKey == "" {
+		return hadAPIKey
+	}
+	return true
 }

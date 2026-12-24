@@ -1,9 +1,85 @@
 package stringutil
 
 import (
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
+
+func TestTruncateUTF8(t *testing.T) {
+	texts := []string{
+		"",
+		strings.Repeat("a", 1100),
+		strings.Repeat("é", 550),
+		strings.Repeat("界", 400),
+		strings.Repeat("😀", 300),
+		strings.Repeat("aé界😀", 120),
+		"这是客服的测试回复：如果你在邮箱里看到这条，说明离线邮件已经打通。直接回复这封邮件，内容会回到这个会话里。",
+	}
+	for _, text := range texts {
+		for limit := -1; limit <= len(text)+1; limit++ {
+			got := TruncateUTF8(text, limit)
+			var want strings.Builder
+			for _, r := range text {
+				if want.Len()+utf8.RuneLen(r) > limit {
+					break
+				}
+				want.WriteRune(r)
+			}
+			if !utf8.ValidString(got) || got != want.String() {
+				t.Fatalf("limit %d: got %q, want %q", limit, got, want.String())
+			}
+		}
+	}
+}
+
+func TestTruncateRunes(t *testing.T) {
+	tests := []struct {
+		name  string
+		in    string
+		limit int
+		want  string
+	}{
+		{"empty", "", 5, ""},
+		{"negative limit", "hello", -1, ""},
+		{"zero limit", "hello", 0, ""},
+		{"below limit", "hello", 10, "hello"},
+		{"at limit", "hello", 5, "hello"},
+		{"above limit", "hello", 3, "hel"},
+		{"unicode at limit", "aé界😀", 4, "aé界😀"},
+		{"unicode above limit", "aé界😀x", 4, "aé界😀"},
+		{"emoji", "😀界éa", 1, "😀"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := TruncateRunes(tt.in, tt.limit)
+			if !utf8.ValidString(got) || got != tt.want {
+				t.Fatalf("TruncateRunes(%q, %d) = %q, want %q", tt.in, tt.limit, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestTruncateRunesInvalidUTF8(t *testing.T) {
+	tests := []struct {
+		in    string
+		limit int
+		want  string
+	}{
+		{"\xff\xfeabc", 2, "��"},
+		{"a\xffb", 2, "a�"},
+		{"a\xff", 2, "a\xff"},
+		{"a\xff", 3, "a\xff"},
+		{"aé\xff", 2, "aé"},
+		{"�x", 1, "�"},
+	}
+	for _, tt := range tests {
+		if got := TruncateRunes(tt.in, tt.limit); got != tt.want {
+			t.Errorf("TruncateRunes(%q, %d) = %q, want %q", tt.in, tt.limit, got, tt.want)
+		}
+	}
+}
 
 func TestWhatsAppPhoneForDialCode(t *testing.T) {
 	tests := []struct {
@@ -254,6 +330,91 @@ func TestRemoveConvPlusAddress(t *testing.T) {
 	}
 }
 
+func TestDedupAndExcludePlusVariants(t *testing.T) {
+	tests := []struct {
+		name      string
+		list      []string
+		baseEmail string
+		expected  []string
+	}{
+		{
+			name:      "removes exact match",
+			list:      []string{"other@domain.com", "support@domain.com"},
+			baseEmail: "support@domain.com",
+			expected:  []string{"other@domain.com"},
+		},
+		{
+			name:      "removes valid UUID v4 plus-addressed variant",
+			list:      []string{"other@domain.com", "support+conv-13216cf7-6626-4b0d-a938-46ce65a20701@domain.com"},
+			baseEmail: "support@domain.com",
+			expected:  []string{"other@domain.com"},
+		},
+		{
+			name:      "removes both exact and UUID v4 plus variant",
+			list:      []string{"support@domain.com", "other@domain.com", "support+conv-a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d@domain.com"},
+			baseEmail: "support@domain.com",
+			expected:  []string{"other@domain.com"},
+		},
+		{
+			name:      "keeps non-conv plus addresses",
+			list:      []string{"support+other@domain.com", "other@domain.com"},
+			baseEmail: "support@domain.com",
+			expected:  []string{"support+other@domain.com", "other@domain.com"},
+		},
+		{
+			name:      "keeps non-UUID conv addresses (user email)",
+			list:      []string{"support+conv-21321@domain.com", "other@domain.com"},
+			baseEmail: "support@domain.com",
+			expected:  []string{"support+conv-21321@domain.com", "other@domain.com"},
+		},
+		{
+			name:      "deduplicates",
+			list:      []string{"other@domain.com", "other@domain.com", "another@domain.com"},
+			baseEmail: "support@domain.com",
+			expected:  []string{"other@domain.com", "another@domain.com"},
+		},
+		{
+			name:      "removes empty strings",
+			list:      []string{"", "other@domain.com", ""},
+			baseEmail: "support@domain.com",
+			expected:  []string{"other@domain.com"},
+		},
+		{
+			name:      "case insensitive base email match",
+			list:      []string{"SUPPORT@domain.com", "other@domain.com"},
+			baseEmail: "support@domain.com",
+			expected:  []string{"other@domain.com"},
+		},
+		{
+			name:      "empty list",
+			list:      []string{},
+			baseEmail: "support@domain.com",
+			expected:  []string{},
+		},
+		{
+			name:      "empty inboxEmail preserves all non-empty emails",
+			list:      []string{"user@example.com", "other@domain.com"},
+			baseEmail: "",
+			expected:  []string{"user@example.com", "other@domain.com"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := DedupAndExcludePlusVariants(tt.list, tt.baseEmail)
+			if len(result) != len(tt.expected) {
+				t.Errorf("got len %d, want %d", len(result), len(tt.expected))
+				return
+			}
+			for i := range result {
+				if result[i] != tt.expected[i] {
+					t.Errorf("at index %d got %s, want %s", i, result[i], tt.expected[i])
+				}
+			}
+		})
+	}
+}
+
 func TestExtractReferenceNumber(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -409,6 +570,27 @@ func TestSplitName(t *testing.T) {
 		})
 	}
 }
+
+func TestCapitalizeFirst(t *testing.T) {
+	tests := []struct {
+		input string
+		want  string
+	}{
+		{input: "", want: ""},
+		{input: "thulasi", want: "Thulasi"},
+		{input: "Thulasi", want: "Thulasi"},
+		{input: "john.doe", want: "John.doe"},
+		{input: "123abc", want: "123abc"},
+		{input: "élodie", want: "Élodie"},
+		{input: "\xffabc", want: "\xffabc"},
+	}
+
+	for _, tt := range tests {
+		if got := CapitalizeFirst(tt.input); got != tt.want {
+			t.Errorf("CapitalizeFirst(%q) = %q, want %q", tt.input, got, tt.want)
+		}
+	}
+}
 func TestGenerateSlug(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -509,9 +691,34 @@ func TestHTML2TextMarkdownLinks(t *testing.T) {
 			want: "Mail [billing](mailto:billing@example.com).",
 		},
 		{
-			name: "linked image becomes bare url",
+			name: "linked image keeps its description and url",
 			html: `<a href="https://x.io"><img src="cid:1" alt="Banner"></a>`,
-			want: "https://x.io",
+			want: "[Banner](https://x.io)",
+		},
+		{
+			name: "image description",
+			html: `<p><img src="cid:1" alt="Screenshot of the error"></p>`,
+			want: "Screenshot of the error",
+		},
+		{
+			name: "image without description",
+			html: `<img src="cid:1">`,
+			want: "[Image]",
+		},
+		{
+			name: "blank image description",
+			html: `<img src="cid:1" alt="   ">`,
+			want: "[Image]",
+		},
+		{
+			name: "image description entities stay literal",
+			html: `<img src="cid:1" alt="Error &amp; &lt;details&gt;">`,
+			want: "Error & <details>",
+		},
+		{
+			name: "text and multiple images",
+			html: `<p>Screenshot:</p><p><img src="cid:1" alt="First error"></p><p><img src="cid:2"></p>`,
+			want: "Screenshot:\n\nFirst error\n\n[Image]",
 		},
 		{
 			name: "bold kept as markdown",

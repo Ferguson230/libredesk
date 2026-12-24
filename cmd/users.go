@@ -8,15 +8,18 @@ import (
 	"strconv"
 	"strings"
 
+	activitylog "github.com/abhinavxd/libredesk/internal/activity_log"
+	almodels "github.com/abhinavxd/libredesk/internal/activity_log/models"
 	amodels "github.com/abhinavxd/libredesk/internal/auth/models"
 	"github.com/abhinavxd/libredesk/internal/envelope"
+	"github.com/abhinavxd/libredesk/internal/httputil"
 	"github.com/abhinavxd/libredesk/internal/image"
 	mmodels "github.com/abhinavxd/libredesk/internal/media/models"
 	notifier "github.com/abhinavxd/libredesk/internal/notification"
 	"github.com/abhinavxd/libredesk/internal/stringutil"
+	tmodels "github.com/abhinavxd/libredesk/internal/team/models"
 	tmpl "github.com/abhinavxd/libredesk/internal/template"
 	"github.com/abhinavxd/libredesk/internal/user/models"
-	realip "github.com/ferluci/fast-realip"
 	"github.com/valyala/fasthttp"
 	"github.com/volatiletech/null/v9"
 	"github.com/zerodha/fastglue"
@@ -112,7 +115,7 @@ func handleUpdateAgentAvailability(r *fastglue.Request) error {
 	var (
 		app      = r.Context.(*App)
 		auser    = r.RequestCtx.UserValue("user").(amodels.User)
-		ip       = realip.FromRequest(r.RequestCtx)
+		ip       = httputil.ClientIP(r.RequestCtx, app.clientIPHeader)
 		availReq availabilityRequest
 	)
 
@@ -178,7 +181,7 @@ func handleUpdateCurrentAgent(r *fastglue.Request) error {
 	)
 	form, err := r.RequestCtx.MultipartForm()
 	if err != nil {
-		app.lo.Error("error parsing form data", "error", err)
+		app.lo.Debug("error parsing form data", "error", err)
 		return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, app.i18n.T("errors.parsingRequest"), nil, envelope.GeneralError)
 	}
 
@@ -224,10 +227,17 @@ func handleCreateAgent(r *fastglue.Request) error {
 		return sendErrorEnvelope(r, err)
 	}
 
-	// Upsert user teams.
 	if len(req.Teams) > 0 {
-		app.team.UpsertUserTeams(agent.ID, req.Teams)
+		if teams, err := app.team.UpsertUserTeams(agent.ID, req.Teams); err == nil {
+			agent.Teams = teams
+		}
 	}
+
+	app.activityLog.Record(almodels.AgentCreated, activityActor(r), models.UserModel, agent.ID, "activityLog.agentCreated",
+		"targetEmail", agent.Email.String,
+		"targetId", fmt.Sprintf("#%d", agent.ID),
+		"roles", joinOrNone(app, agent.Roles),
+		"teams", joinOrNone(app, teamNames(agent.Teams)))
 
 	if req.SendWelcomeEmail {
 		// Generate reset token.
@@ -255,12 +265,6 @@ func handleCreateAgent(r *fastglue.Request) error {
 		}
 	}
 
-	// Refetch agent as other details might've changed.
-	agent, err = app.user.GetAgent(agent.ID, "")
-	if err != nil {
-		return sendErrorEnvelope(r, err)
-	}
-
 	return r.SendEnvelope(agent)
 }
 
@@ -270,7 +274,7 @@ func handleUpdateAgent(r *fastglue.Request) error {
 		app   = r.Context.(*App)
 		req   = agentReq{}
 		auser = r.RequestCtx.UserValue("user").(amodels.User)
-		ip    = realip.FromRequest(r.RequestCtx)
+		ip    = httputil.ClientIP(r.RequestCtx, app.clientIPHeader)
 		id, _ = strconv.Atoi(r.RequestCtx.UserValue("id").(string))
 	)
 	if id == 0 {
@@ -293,47 +297,58 @@ func handleUpdateAgent(r *fastglue.Request) error {
 	if agent.Type != models.UserTypeAgent {
 		return r.SendErrorEnvelope(fasthttp.StatusNotFound, app.i18n.Ts("globals.messages.notFound", "name", app.i18n.T("globals.terms.agent")), nil, envelope.NotFoundError)
 	}
-	oldAvailabilityStatus := agent.AvailabilityStatus
-
-	// Update agent with individual fields
-	if err = app.user.UpdateAgent(id, req.FirstName, req.LastName, req.Email, req.Roles, req.Enabled, req.AvailabilityStatus, req.NewPassword); err != nil {
+	updated, err := app.user.UpdateAgent(id, req.FirstName, req.LastName, req.Email, req.Roles, req.Enabled, req.AvailabilityStatus, req.NewPassword)
+	if err != nil {
 		return sendErrorEnvelope(r, err)
 	}
 
 	app.user.InvalidateAgentCache(id)
 	app.wsHub.KickUser(id)
-	if req.NewPassword != "" || !req.Enabled {
-		if err := app.auth.DestroyUserSessions(r.RequestCtx, id); err != nil {
-			return sendErrorEnvelope(r, err)
-		}
-	}
+
+	// The account is already saved. Include team changes only if their separate write succeeds.
+	updated.Teams = agent.Teams
+	defer func() { logAgentChanges(r, agent, updated) }()
 
 	// Create activity log if user availability status changed.
-	if oldAvailabilityStatus != req.AvailabilityStatus {
-		if err := app.activityLog.UserAvailability(auser.ID, auser.Email, req.AvailabilityStatus, ip, req.Email, id); err != nil {
+	if agent.AvailabilityStatus != updated.AvailabilityStatus {
+		if err := app.activityLog.UserAvailability(auser.ID, auser.Email, updated.AvailabilityStatus, ip, updated.Email.String, id); err != nil {
 			app.lo.Error("error creating activity log", "error", err)
 		}
 	}
 
 	// Log activity if password was changed.
 	if req.NewPassword != "" {
-		if err := app.activityLog.PasswordSet(auser.ID, auser.Email, ip, id, req.Email); err != nil {
+		if err := app.activityLog.PasswordSet(auser.ID, auser.Email, ip, id, updated.Email.String); err != nil {
 			app.lo.Error("error creating activity log", "error", err)
 		}
 	}
 
-	// Upsert agent teams.
-	if err := app.team.UpsertUserTeams(id, req.Teams); err != nil {
-		return sendErrorEnvelope(r, err)
+	if req.NewPassword != "" || !req.Enabled {
+		if err := app.auth.DestroyUserSessions(r.RequestCtx, id); err != nil {
+			return sendErrorEnvelope(r, err)
+		}
 	}
 
+	// A disabled agent cannot work their open conversations, unassign them so they return to the queue.
+	if !req.Enabled {
+		if err := app.conversation.UnassignOpen(id); err != nil {
+			return sendErrorEnvelope(r, err)
+		}
+	}
+
+	teams, err := app.team.UpsertUserTeams(id, req.Teams)
+	if err != nil {
+		return sendErrorEnvelope(r, err)
+	}
+	updated.Teams = teams
+
 	// Refetch agent and return.
-	agent, err = app.user.GetAgent(id, "")
+	result, err := app.user.GetAgent(id, "" /** email **/)
 	if err != nil {
 		return sendErrorEnvelope(r, err)
 	}
 
-	return r.SendEnvelope(agent)
+	return r.SendEnvelope(result)
 }
 
 // handleDeleteAgent soft deletes an agent.
@@ -352,9 +367,15 @@ func handleDeleteAgent(r *fastglue.Request) error {
 		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, app.i18n.T("user.userCannotDeleteSelf"), nil, envelope.InputError)
 	}
 
-	// Soft delete user.
-	if err = app.user.SoftDeleteAgent(id); err != nil {
+	email, deleted, err := app.user.SoftDeleteAgent(id)
+	if err != nil {
 		return sendErrorEnvelope(r, err)
+	}
+
+	if deleted {
+		app.activityLog.Record(almodels.AgentDeleted, activityActor(r), models.UserModel, id, "activityLog.agentDeleted",
+			"targetEmail", email,
+			"targetId", fmt.Sprintf("#%d", id))
 	}
 
 	defer app.wsHub.KickUser(id)
@@ -472,12 +493,12 @@ func handleResetPassword(r *fastglue.Request) error {
 // handleSetPassword resets the password with the provided token.
 func handleSetPassword(r *fastglue.Request) error {
 	var (
-		app       = r.Context.(*App)
-		agent, ok = r.RequestCtx.UserValue("user").(amodels.User)
-		req       setPasswordRequest
+		app         = r.Context.(*App)
+		current, ok = r.RequestCtx.UserValue("user").(amodels.User)
+		req         setPasswordRequest
 	)
 
-	if ok && agent.ID > 0 {
+	if ok && current.ID > 0 {
 		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, app.i18n.T("user.userAlreadyLoggedIn"), nil, envelope.InputError)
 	}
 
@@ -489,16 +510,23 @@ func handleSetPassword(r *fastglue.Request) error {
 		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, app.i18n.Ts("globals.messages.empty", "name", "{globals.terms.password}"), nil, envelope.InputError)
 	}
 
-	id, err := app.user.ResetPassword(req.Token, req.Password)
+	agent, err := app.user.ResetPassword(req.Token, req.Password)
 	if err != nil {
 		return sendErrorEnvelope(r, err)
 	}
-	app.user.InvalidateAgentCache(id)
-	app.wsHub.KickUser(id)
-	if err := app.auth.DestroyUserSessions(r.RequestCtx, id); err != nil {
+	app.user.InvalidateAgentCache(agent.ID)
+	app.wsHub.KickUser(agent.ID)
+
+	// The request has no session, so the agent who used the reset link is the actor.
+	app.activityLog.Record(almodels.AgentPasswordSet, activitylog.Actor{
+		ID:    agent.ID,
+		Email: agent.Email.String,
+		IP:    httputil.ClientIP(r.RequestCtx, app.clientIPHeader),
+	}, models.UserModel, agent.ID, "activityLog.agentPasswordReset")
+
+	if err := app.auth.DestroyUserSessions(r.RequestCtx, agent.ID); err != nil {
 		return sendErrorEnvelope(r, err)
 	}
-
 	return r.SendEnvelope(true)
 }
 
@@ -545,7 +573,7 @@ func uploadUserAvatar(r *fastglue.Request, user models.User, files []*multipart.
 
 	resized, err := image.Downscale(image.AvatarMaxDim, file)
 	if err != nil {
-		app.lo.Error("error downscaling avatar", "user_id", user.ID, "error", err)
+		app.lo.Debug("error downscaling avatar", "user_id", user.ID, "error", err)
 		return envelope.NewError(envelope.InputError, app.i18n.T("globals.messages.fileTypeisNotAnImage"), nil)
 	}
 	srcFileSize := resized.Len()
@@ -604,6 +632,10 @@ func handleGenerateAPIKey(r *fastglue.Request) error {
 	}
 	app.user.InvalidateAgentCache(user.ID)
 
+	app.activityLog.Record(almodels.AgentAPIKeyGenerated, activityActor(r), models.UserModel, user.ID, "activityLog.agentApiKeyGenerated",
+		"targetEmail", user.Email.String,
+		"targetId", fmt.Sprintf("#%d", user.ID))
+
 	// Return the API key and secret (only shown once)
 	response := struct {
 		APIKey    string `json:"api_key"`
@@ -636,10 +668,18 @@ func handleRevokeAPIKey(r *fastglue.Request) error {
 	}
 
 	// Revoke API key
-	if err := app.user.RevokeAPIKey(id); err != nil {
+	revoked, err := app.user.RevokeAPIKey(id)
+	if err != nil {
 		return sendErrorEnvelope(r, err)
 	}
+	if !revoked {
+		return r.SendEnvelope(true)
+	}
 	app.user.InvalidateAgentCache(id)
+
+	app.activityLog.Record(almodels.AgentAPIKeyRevoked, activityActor(r), models.UserModel, id, "activityLog.agentApiKeyRevoked",
+		"targetEmail", user.Email.String,
+		"targetId", fmt.Sprintf("#%d", id))
 
 	return r.SendEnvelope(true)
 }
@@ -671,4 +711,53 @@ func validateAgentRequest(app *App, req *agentReq) error {
 	}
 
 	return nil
+}
+
+// logAgentChanges records an enable or disable entry and an entry listing role and team changes between two loads of an agent.
+func logAgentChanges(r *fastglue.Request, before, after models.User) {
+	var (
+		app   = r.Context.(*App)
+		actor = activityActor(r)
+		email = after.Email.String
+		ref   = fmt.Sprintf("#%d", after.ID)
+	)
+
+	if before.Enabled != after.Enabled {
+		key := "activityLog.agentDisabled"
+		if after.Enabled {
+			key = "activityLog.agentEnabled"
+		}
+		app.activityLog.Record(almodels.AgentUpdated, actor, models.UserModel, after.ID, key, "targetEmail", email, "targetId", ref)
+	}
+
+	changes := app.activityLog.NewChanges()
+	changes.Value(app.i18n.T("globals.terms.email"), before.Email.String, after.Email.String)
+	changes.Value(app.i18n.T("globals.terms.firstName"), before.FirstName, after.FirstName)
+	changes.Value(app.i18n.T("globals.terms.lastName"), before.LastName, after.LastName)
+	changes.List(app.i18n.Tc("globals.terms.role", 2), before.Roles, after.Roles)
+	changes.List(app.i18n.Tc("globals.terms.team", 2), teamNames(before.Teams), teamNames(after.Teams))
+	if changes.Empty() {
+		return
+	}
+	app.activityLog.Record(almodels.AgentUpdated, actor, models.UserModel, after.ID, "activityLog.agentUpdated",
+		"targetEmail", email,
+		"targetId", ref,
+		"changes", changes.String())
+}
+
+// teamNames returns the names of the given teams.
+func teamNames(teams tmodels.TeamsCompact) []string {
+	names := make([]string, 0, len(teams))
+	for _, t := range teams {
+		names = append(names, t.Name)
+	}
+	return names
+}
+
+// joinOrNone joins names with commas, or returns the translated "None" for an empty list.
+func joinOrNone(app *App, names []string) string {
+	if len(names) == 0 {
+		return app.i18n.T("globals.terms.none")
+	}
+	return strings.Join(names, ", ")
 }

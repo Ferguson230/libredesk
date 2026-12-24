@@ -175,6 +175,12 @@ const routes = [
             component: () =>
               import('@main/views/account/notifications/NotificationPreferences.vue'),
             meta: { titleKey: 'globals.terms.notification', titleCount: 2 }
+          },
+          {
+            path: 'security',
+            name: 'account-security',
+            component: () => import('@main/views/account/security/SecurityView.vue'),
+            meta: { titleKey: 'globals.terms.security' }
           }
         ]
       },
@@ -534,6 +540,12 @@ const routes = [
             ]
           },
           {
+            path: 'two-factor',
+            name: 'admin-two-factor',
+            component: () => import('@main/views/admin/security/TwoFactorSettings.vue'),
+            meta: { titleKey: 'globals.terms.twoFactorAuthentication' }
+          },
+          {
             path: 'sso',
             component: () => import('@main/views/admin/oidc/OIDC.vue'),
             name: 'sso',
@@ -694,6 +706,23 @@ const routes = [
 const router = createRouter({
   history: createWebHistory(import.meta.env.BASE_URL),
   routes: routes
+})
+
+const preloadErrors = new WeakSet()
+const reloadKey = 'libredesk:preload-reload'
+
+window.addEventListener('vite:preloadError', (event) => {
+  preloadErrors.add(event.payload)
+})
+
+router.onError((error, to) => {
+  if (!preloadErrors.has(error) || sessionStorage.getItem(reloadKey) === to.fullPath) return
+  sessionStorage.setItem(reloadKey, to.fullPath)
+  window.location.assign(to.fullPath)
+})
+
+router.afterEach((to, from, failure) => {
+  if (!failure) sessionStorage.removeItem(reloadKey)
 })
 
 router.beforeEach((to, from, next) => {

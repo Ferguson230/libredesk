@@ -191,7 +191,7 @@
         </FormItem>
       </FormField>
 
-      <div :class="[ROW_CLASS, 'grid grid-cols-1 sm:grid-cols-2 sm:gap-4']">
+      <div :class="[ROW_CLASS, 'grid grid-cols-1 gap-y-1 py-1 sm:grid-cols-2 sm:gap-4']">
         <FormField v-slot="{ componentField }" name="team_id">
           <FormItem class="flex items-center gap-2 min-w-0 space-y-0">
             <FormLabel :class="ROW_LABEL_CLASS">{{ $t('globals.terms.team', 1) }}</FormLabel>
@@ -211,6 +211,7 @@
               <SelectAgentCombobox
                 v-bind="componentField"
                 include-none
+                block-away-reassigning
                 :button-class="isUnset(componentField.modelValue) ? ROW_COMBOBOX_EMPTY_CLASS : ROW_COMBOBOX_CLASS"
               />
             </FormControl>
@@ -330,6 +331,7 @@ import api from '@/api'
 import { useContactSearch } from '@/features/conversation/useContactSearch.js'
 import ContactSearchResults from '@/features/conversation/ContactSearchResults.vue'
 import { useNewConversationDraft } from '@/features/conversation/useNewConversationDraft.js'
+import { useClearBlockedSelfAssignee } from '@/features/conversation/useClearBlockedSelfAssignee.js'
 import { hasPendingInlineUpload } from '@main/composables/useInlineImageUpload'
 import { useIsComposerCramped } from '@main/composables/useIsComposerCramped'
 
@@ -463,6 +465,11 @@ const form = useForm({
     last_name: ''
   }
 })
+
+useClearBlockedSelfAssignee(
+  () => form.values.agent_id,
+  () => form.setFieldValue('agent_id', null, false /** shouldValidate **/)
+)
 
 const fromOptions = computed(() => {
   const inbox = inboxStore.inboxes.find((item) => String(item.id) === String(form.values.inbox_id))

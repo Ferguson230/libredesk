@@ -28,6 +28,8 @@ const (
 	maxToolResultChars = 64 << 10
 
 	maxToolNameLen = 64
+	// maxToolDisplayNameLen must stay in sync with the ai_tools.display_name DB check constraint.
+	maxToolDisplayNameLen = 140
 )
 
 var (
@@ -127,6 +129,7 @@ type ToolContext struct {
 	ContactID         int
 	ContactExternalID string
 	ContactType       string
+	ContactPhone      string
 	ConversationUUID  string
 	InboxID           int
 	// ContactEmail is evaluated live per tool call (never snapshotted) so a contact whose email is
@@ -135,6 +138,10 @@ type ToolContext struct {
 	// Verified is evaluated live per tool call (never snapshotted) so a contact who verifies
 	// mid-turn passes on the same turn. A nil func is treated as unverified (fail closed).
 	Verified func() bool
+	// OnToolRequest receives a custom tool's name and display name just before its HTTP request is sent.
+	OnToolRequest func(name, displayName string)
+	// OnToolSuccess reports a successful HTTP response after reading its body.
+	OnToolSuccess func()
 }
 
 func (c ToolContext) verified() bool { return c.Verified != nil && c.Verified() }
@@ -177,6 +184,8 @@ func (t *httpTool) Parameters() types.JSONText {
 }
 
 func (t *httpTool) approvalRequired() bool { return t.tool.RequiresAgentApproval }
+
+func (t *httpTool) displayName() string { return t.tool.DisplayName }
 
 func (t *httpTool) toolID() int { return t.tool.ID }
 
@@ -260,12 +269,18 @@ func (t *httpTool) Execute(ctx context.Context, args string) (string, error) {
 	if email := t.tctx.contactEmail(); email != "" {
 		req.Header.Set("X-Libredesk-Contact-Email", email)
 	}
+	if t.tctx.ContactPhone != "" {
+		req.Header.Set("X-Libredesk-Contact-Phone", t.tctx.ContactPhone)
+	}
 	req.Header.Set("X-Libredesk-Contact-Verified", strconv.FormatBool(t.tctx.verified()))
 	if t.tctx.ConversationUUID != "" {
 		req.Header.Set("X-Libredesk-Conversation-UUID", t.tctx.ConversationUUID)
 	}
 	if t.tctx.InboxID != 0 {
 		req.Header.Set("X-Libredesk-Inbox-Id", strconv.Itoa(t.tctx.InboxID))
+	}
+	if t.tctx.OnToolRequest != nil {
+		t.tctx.OnToolRequest(t.tool.Name, t.tool.DisplayName)
 	}
 	resp, err := t.client.Do(req)
 	if err != nil {
@@ -274,13 +289,20 @@ func (t *httpTool) Execute(ctx context.Context, args string) (string, error) {
 	}
 	defer resp.Body.Close()
 
-	out, _ := io.ReadAll(io.LimitReader(resp.Body, maxToolResponseBytes))
+	out, err := io.ReadAll(io.LimitReader(resp.Body, maxToolResponseBytes))
+	if err != nil {
+		t.lo.Error("error reading custom tool response", "tool_id", t.tool.ID, "conversation_uuid", t.tctx.ConversationUUID, "status", resp.StatusCode, "error", err)
+	}
 	body := string(out)
 	if len(body) > maxToolResultChars {
 		body = trimToRuneBoundary(body, maxToolResultChars) + "\n[tool response truncated]"
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		t.lo.Warn("custom tool returned unsuccessful HTTP status", "tool_id", t.tool.ID, "conversation_uuid", t.tctx.ConversationUUID, "status", resp.StatusCode)
 		return fmt.Sprintf("tool returned status %d: %s", resp.StatusCode, body), nil
+	}
+	if err == nil && t.tctx.OnToolSuccess != nil {
+		t.tctx.OnToolSuccess()
 	}
 	return body, nil
 }

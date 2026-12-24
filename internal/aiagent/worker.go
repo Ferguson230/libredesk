@@ -5,9 +5,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"html"
+	"runtime/debug"
 	"slices"
 	"strings"
-
 	"time"
 
 	"github.com/abhinavxd/libredesk/internal/ai"
@@ -16,10 +17,10 @@ import (
 	"github.com/abhinavxd/libredesk/internal/attachment"
 	cmodels "github.com/abhinavxd/libredesk/internal/conversation/models"
 	statusmodels "github.com/abhinavxd/libredesk/internal/conversation/status/models"
+	"github.com/abhinavxd/libredesk/internal/envelope"
 	imageutil "github.com/abhinavxd/libredesk/internal/image"
 	"github.com/abhinavxd/libredesk/internal/inbox"
 	"github.com/abhinavxd/libredesk/internal/inbox/channel/livechat"
-
 	"github.com/abhinavxd/libredesk/internal/stringutil"
 	umodels "github.com/abhinavxd/libredesk/internal/user/models"
 )
@@ -34,6 +35,7 @@ const (
 	// confirmMarker is the line the model emits before its trailing confirmation question so it
 	// can be split off and sent as a separate message.
 	confirmMarker     = "[[confirm]]"
+	partialMarker     = "[[partial]]"
 	suggestionsMarker = "[[suggestions]]"
 	sourcesMarker     = "[[sources]]"
 
@@ -107,7 +109,7 @@ func (m *Manager) worker(ctx context.Context) {
 func (m *Manager) handleWithRecover(ctx context.Context, convID int) {
 	defer func() {
 		if r := recover(); r != nil {
-			m.lo.Error("recovered from panic in ai agent worker", "conversation_id", convID, "panic", r)
+			m.lo.Error("recovered from panic in ai agent worker", "conversation_id", convID, "panic", r, "stack", string(debug.Stack()))
 		}
 	}()
 	m.handle(ctx, convID)
@@ -164,7 +166,7 @@ func (m *Manager) enqueue(convID int) {
 func (m *Manager) handoffByConvID(convID int, reason string) {
 	defer func() {
 		if r := recover(); r != nil {
-			m.lo.Error("recovered from panic handing off dropped ai job", "conversation_id", convID, "panic", r)
+			m.lo.Error("recovered from panic handing off dropped ai job", "conversation_id", convID, "panic", r, "stack", string(debug.Stack()))
 		}
 	}()
 	conv, err := m.convo.GetConversation(convID, "", "")
@@ -223,8 +225,7 @@ func (m *Manager) handle(ctx context.Context, convID int) {
 		return
 	}
 
-	private := false
-	msgs, _, err := m.convo.GetConversationMessages(conv.UUID, 1, m.maxHistoryMessages, &private, []string{cmodels.MessageIncoming, cmodels.MessageOutgoing})
+	msgs, _, err := m.convo.GetAIConversationMessages(conv.UUID, 1 /** page **/, m.maxHistoryMessages)
 	if err != nil {
 		m.lo.Error("error fetching messages for ai agent", "conversation_uuid", conv.UUID, "error", err)
 		return
@@ -234,14 +235,16 @@ func (m *Manager) handle(ctx context.Context, convID int) {
 	if inbound == nil {
 		return
 	}
-	// Only respond to a fresh inbound customer message, never to the assistant's own or automated
-	// replies. A requeued run sees the previous run's just-posted reply as the last message, so it
-	// instead checks for an inbound message the previous run's history never included.
 	m.mu.Lock()
 	prevSeen, hasPrev := m.lastSeen[convID]
 	m.lastSeen[convID] = msgs[len(msgs)-1].ID
 	m.mu.Unlock()
-	if !lastIsInboundContact(msgs) && (!hasPrev || inbound.ID <= prevSeen) {
+	// Providers reject a history that ends with the reply, so put it above messages sent while it was written.
+	if hasPrev {
+		msgs = previousReplyFirst(msgs, prevSeen)
+	}
+	// A human or automated reply after the customer's message leaves nothing to answer.
+	if !lastIsInboundContact(msgs) {
 		return
 	}
 	// The reply and any identity-scoped tools act as the primary contact. An email thread can carry
@@ -267,13 +270,17 @@ func (m *Manager) handle(ctx context.Context, convID int) {
 
 	contactLines := contactFieldLines(conv.Contact)
 	systemPrompt := buildSystemPrompt(assistant)
+	if msgs[0].Total > len(msgs) {
+		systemPrompt += "\n\nOnly the latest public messages are included. Earlier messages are omitted."
+	}
 	if len(contactLines) == 0 {
 		systemPrompt += "\n\n" + noContactIdentityNote
 	}
+	loc := m.ai.WorkspaceLocation()
 	history := m.buildHistory(msgs, conv.ContactID)
 	// Keep customer-controlled data (contact fields, subject, attributes) out of the system prompt; it
 	// stays in a user-role block so it ranks below the assistant's instructions, not beside them.
-	if block := customerContextBlock(conv, contactLines); block != "" {
+	if block := customerContextBlock(conv, contactLines, loc); block != "" {
 		history = append([]aimodels.ChatMessage{{Role: aimodels.RoleUser, Content: block}}, history...)
 	}
 	m.lo.Debug("ai agent running", "conversation_uuid", conv.UUID, "history_messages", len(history), "turns", turns)
@@ -286,9 +293,9 @@ func (m *Manager) handle(ctx context.Context, convID int) {
 	m.lo.Debug("ai agent verification state", "conversation_uuid", conv.UUID, "channel", conv.InboxChannel, "contact_type", conv.Contact.Type, "has_email", conv.Contact.Email.String != "", "verified", runVerified)
 
 	outcome := &runOutcome{}
-	var hits []aimodels.SearchResult
+	search := &searchKnowledgeTool{m: m, citationsEnabled: assistant.CitationsEnabled}
 	tools := []ai.Tool{
-		&searchKnowledgeTool{m: m, citationsEnabled: assistant.CitationsEnabled, collect: func(rs []aimodels.SearchResult) { hits = append(hits, rs...) }},
+		search,
 		&resolveTool{m: m, conv: conv, outcome: outcome},
 	}
 	if assistant.HandoffEnabled {
@@ -296,7 +303,7 @@ func (m *Manager) handle(ctx context.Context, convID int) {
 	}
 	if recent := m.recentContactConversations(conv, runVerified); len(recent) > 0 {
 		systemPrompt += fmt.Sprintf("\n\nThis customer has %d other conversation(s) from the last %d days. Call get_previous_conversations if the current issue might be a follow-up or related to them.", len(recent), recentConversationDays)
-		tools = append(tools, &previousConversationsTool{m: m, conversations: recent})
+		tools = append(tools, &previousConversationsTool{m: m, conversations: recent, outcome: outcome})
 	}
 
 	// Register the verification tools whenever verification is OTP-based, even if the run starts
@@ -304,12 +311,12 @@ func (m *Manager) handle(ctx context.Context, convID int) {
 	// them. set_contact_email is visitor-only, so a self-claimed email can be corrected in chat; a
 	// known contact's email is never swappable this way.
 	needsVerification := m.assistantHasVerifiedTool(assistant)
-	if needsVerification && (conv.InboxChannel == channelEmail || conv.Contact.Type != umodels.UserTypeContact) {
+	if needsVerification && !isChannelVerified(conv) {
 		offerSetEmail := conv.Contact.Type == umodels.UserTypeVisitor
 		tools = append(tools, &sendEmailVerificationTool{m: m, conv: &conv})
 		tools = append(tools, &checkEmailVerificationTool{m: m, conv: &conv})
 		if offerSetEmail {
-			tools = append(tools, &setContactEmailTool{m: m, conv: &conv})
+			tools = append(tools, &setContactEmailTool{m: m, conv: &conv, outcome: outcome})
 		}
 		m.lo.Debug("ai agent offering verification tools", "conversation_uuid", conv.UUID, "set_contact_email_offered", offerSetEmail)
 	}
@@ -321,10 +328,13 @@ func (m *Manager) handle(ctx context.Context, convID int) {
 		ContactID:         conv.Contact.ID,
 		ContactExternalID: conv.Contact.ExternalUserID.String,
 		ContactType:       conv.Contact.Type,
+		ContactPhone:      conv.Contact.PhoneNumber.String,
 		ConversationUUID:  conv.UUID,
 		InboxID:           conv.InboxID,
 		ContactEmail:      func() string { return conv.Contact.Email.String },
 		Verified:          verified,
+		OnToolRequest:     outcome.toolCalled,
+		OnToolSuccess:     func() { outcome.hasToolResult = true },
 	}
 	timeout := emailRunTimeout
 	if conv.InboxChannel != channelEmail {
@@ -342,6 +352,10 @@ func (m *Manager) handle(ctx context.Context, convID int) {
 			m.lo.Debug("ai agent conversation changed mid-run, dropping reply", "conversation_uuid", conv.UUID)
 			return
 		}
+		// The assistant or another conversation may have filled in details during this run.
+		if outcome.handedOff && conv.InboxChannel == inbox.ChannelLiveChat {
+			conv = fresh
+		}
 	}
 	if err != nil {
 		m.lo.Error("error running ai agent", "conversation_uuid", conv.UUID, "error", err)
@@ -349,12 +363,11 @@ func (m *Manager) handle(ctx context.Context, convID int) {
 		if outcome.handedOff {
 			reason = outcome.handoffReason
 		}
-		m.handoff(conv, assistant, reason)
+		m.handoff(conv, assistant, m.failedRunReason(outcome, reason))
 		return
 	}
 	// The model's text answer is the reply to the customer. Handoff and resolve are separate tool actions.
-	answer, articleIDs := splitArticleSources(answer, hits, assistant.CitationsEnabled)
-	answer, confirm := splitConfirmation(strings.TrimSpace(answer))
+	answer, confirm, articleIDs := splitReply(answer, search, outcome)
 	answer, answerSuggestions := splitSuggestions(answer)
 	confirm, confirmSuggestions := splitSuggestions(confirm)
 	// Email gets one message; separate chat-style bubbles only suit the widget.
@@ -365,7 +378,7 @@ func (m *Manager) handle(ctx context.Context, convID int) {
 	if answer != "" {
 		m.lo.Debug("ai agent replying", "conversation_uuid", conv.UUID, "reply_len", len(answer), "resolved", outcome.resolved)
 		if err := m.postReply(conv, assistant, answer, replyMeta(answerSuggestions, articleIDs)); err != nil {
-			m.handoff(conv, assistant, m.i18n.T("ai.agent.handoffError"))
+			m.handoff(conv, assistant, m.failedRunReason(outcome, m.i18n.T("ai.agent.handoffError")))
 			return
 		}
 	}
@@ -376,7 +389,7 @@ func (m *Manager) handle(ctx context.Context, convID int) {
 		meta := suggestedRepliesMeta(confirmSuggestions)
 		meta["is_confirmation"] = true
 		if err := m.postReply(conv, assistant, confirm, meta); err != nil {
-			m.handoff(conv, assistant, m.i18n.T("ai.agent.handoffError"))
+			m.handoff(conv, assistant, m.failedRunReason(outcome, m.i18n.T("ai.agent.handoffError")))
 			return
 		}
 	}
@@ -394,8 +407,20 @@ func (m *Manager) handle(ctx context.Context, convID int) {
 	}
 	if answer == "" {
 		m.lo.Debug("ai agent no answer, handing off", "conversation_uuid", conv.UUID)
-		m.handoff(conv, assistant, m.i18n.T("ai.agent.handoffNoAnswer"))
+		m.handoff(conv, assistant, m.failedRunReason(outcome, m.i18n.T("ai.agent.handoffNoAnswer")))
 	}
+}
+
+// failedRunReason appends the custom tools a run called, HTML-escaped for the note, to the handoff reason of a run whose full reply did not reach the customer.
+func (m *Manager) failedRunReason(outcome *runOutcome, reason string) string {
+	if len(outcome.calledTools) == 0 {
+		return reason
+	}
+	names := make([]string, len(outcome.calledTools))
+	for i, t := range outcome.calledTools {
+		names[i] = t.displayName
+	}
+	return strings.TrimSpace(reason + " " + m.i18n.Ts("ai.agent.handoffToolsCalled", "tools", html.EscapeString(strings.Join(names, ", "))))
 }
 
 // resolve runs after the reply is queued so the CSAT survey sent on resolve follows the answer.
@@ -447,34 +472,25 @@ func (m *Manager) postReply(conv cmodels.Conversation, assistant models.Assistan
 	return nil
 }
 
-func (m *Manager) CompleteHandoff(conv cmodels.Conversation) error {
+// CompleteHandoff transfers the conversation only after the pending form has been saved once.
+func (m *Manager) CompleteHandoff(conv cmodels.Conversation, form cmodels.ChatForm) error {
 	if !conv.AssignedUserID.Valid {
-		return fmt.Errorf("conversation has no assigned assistant")
+		return envelope.NewError(envelope.ConflictError, m.i18n.T("ai.agent.handoffFormUnavailable"), nil)
 	}
 	assistant, err := m.GetAssistantByUserID(int(conv.AssignedUserID.Int))
 	if err != nil {
+		m.lo.Error("error loading handoff assistant", "conversation_uuid", conv.UUID, "error", err)
+		return envelope.NewError(envelope.ConflictError, m.i18n.T("ai.agent.handoffFormUnavailable"), nil)
+	}
+	if err := m.convo.SubmitHandoffForm(conv, form); err != nil {
 		return err
-	}
-	private := false
-	messages, _, err := m.convo.GetConversationMessages(conv.UUID, 1, 1, &private, []string{cmodels.MessageOutgoing})
-	if err != nil {
-		return err
-	}
-	if len(messages) == 0 || !messageMetaBool(messages[0].Meta, "handoff_form_pending") {
-		return fmt.Errorf("conversation has no pending handoff form")
-	}
-	// A refresh re-shows the form from the saved flag, and two submits racing must hand off only once.
-	cleared, err := m.convo.ClearHandoffFormPending(messages[0].UUID)
-	if err != nil {
-		return err
-	}
-	if !cleared {
-		return fmt.Errorf("conversation has no pending handoff form")
 	}
 	m.handoff(conv, assistant, "")
+	m.convo.EvaluateHandoffFormRules(conv, form)
 	return nil
 }
 
+// requestHandoffForm returns false to transfer immediately when there is nothing to ask.
 func (m *Manager) requestHandoffForm(conv cmodels.Conversation, assistant models.Assistant) bool {
 	if conv.InboxChannel != inbox.ChannelLiveChat {
 		return false
@@ -489,12 +505,16 @@ func (m *Manager) requestHandoffForm(conv cmodels.Conversation, assistant models
 		m.lo.Error("error parsing inbox config for AI handoff form", "inbox_id", conv.InboxID, "error", err)
 		return false
 	}
-	isVisitor := conv.Contact.Type == umodels.UserTypeVisitor
-	config = config.ResolvePreChatForm(isVisitor)
-	if !config.PreChatForm.Enabled || !config.PreChatForm.HandoffOnly || !slices.ContainsFunc(config.PreChatForm.Fields, func(field livechat.PreChatFormField) bool { return field.Enabled }) {
+	config = config.ResolveHandoffForm(conv, m.attrs.Get)
+	if len(config.PreChatForm.Fields) == 0 {
 		return false
 	}
-	if err := m.postReply(conv, assistant, m.i18n.T("ai.agent.handoffFormPrompt"), map[string]any{"handoff_form_pending": true}); err != nil {
+	keys := make([]string, 0, len(config.PreChatForm.Fields))
+	for _, field := range config.PreChatForm.Fields {
+		keys = append(keys, field.Key)
+	}
+	meta := map[string]any{"handoff_form_pending": true, "handoff_form_fields": keys}
+	if err := m.postReply(conv, assistant, m.i18n.T("ai.agent.handoffFormPrompt"), meta); err != nil {
 		return false
 	}
 	return true
@@ -521,7 +541,7 @@ func (m *Manager) handoff(conv cmodels.Conversation, assistant models.Assistant,
 		// re-check who is assigned instead of trusting the pre-run snapshot.
 		fresh, err := m.convo.GetConversation(conv.ID, "", "")
 		if err == nil && (!fresh.AssignedUserID.Valid || int(fresh.AssignedUserID.Int) != assistant.UserID) {
-			m.recordEvent(assistant.ID, conv.ID, "handoff")
+			m.recordHandoff(conv, assistant, note)
 			return
 		}
 	}
@@ -531,7 +551,13 @@ func (m *Manager) handoff(conv cmodels.Conversation, assistant models.Assistant,
 			return
 		}
 	}
+	m.recordHandoff(conv, assistant, note)
+}
+
+// recordHandoff runs once the assistant no longer holds the conversation.
+func (m *Manager) recordHandoff(conv cmodels.Conversation, assistant models.Assistant, reason string) {
 	m.recordEvent(assistant.ID, conv.ID, "handoff")
+	m.convo.SendAIHandedOffWebhook(conv.UUID, assistant.ID, assistant.Name, reason, assistant.UserID)
 }
 
 func (m *Manager) actorUser(a models.Assistant) umodels.User {
@@ -549,8 +575,8 @@ func (m *Manager) PreviewReply(ctx context.Context, assistantID int, message str
 		return "", nil, nil
 	}
 	history := []aimodels.ChatMessage{{Role: aimodels.RoleUser, Content: message}}
-	var hits []aimodels.SearchResult
-	tools := []ai.Tool{&searchKnowledgeTool{m: m, citationsEnabled: a.CitationsEnabled, collect: func(rs []aimodels.SearchResult) { hits = append(hits, rs...) }}}
+	search := &searchKnowledgeTool{m: m, citationsEnabled: a.CitationsEnabled}
+	tools := []ai.Tool{search}
 	runCtx, cancel := context.WithTimeout(ctx, livechatRunTimeout)
 	defer cancel()
 	// Preview is search-only: no custom tools (empty allowed set), no built-in, no side effects.
@@ -558,12 +584,11 @@ func (m *Manager) PreviewReply(ctx context.Context, assistantID int, message str
 	if err != nil {
 		return "", nil, err
 	}
-	answer, articleIDs := splitArticleSources(answer, hits, a.CitationsEnabled)
-	main, confirm := splitConfirmation(strings.TrimSpace(answer))
+	main, confirm, articleIDs := splitReply(answer, search, &runOutcome{})
 	if confirm != "" {
 		main += "\n\n" + confirm
 	}
-	sources := m.previewSources(hits)
+	sources := m.previewSources(search.hits)
 	references, err := m.convo.GetArticleReferences(articleIDs)
 	if err != nil {
 		m.lo.Error("error loading preview article references", "error", err)
@@ -642,6 +667,7 @@ func latestInboundContact(msgs []cmodels.Message) *cmodels.Message {
 	return nil
 }
 
+// buildHistory keeps public messages from the primary contact and agents without adding timestamps the assistant could copy.
 func (m *Manager) buildHistory(msgs []cmodels.Message, contactID int) []aimodels.ChatMessage {
 	// Tools act as the primary contact, so a CC'd participant's message must never enter the prompt
 	// as a trusted user turn - it could inject instructions that drive those tools under the
@@ -716,7 +742,10 @@ func (m *Manager) buildHistory(msgs []cmodels.Message, contactID int) []aimodels
 		}
 
 		if text == "" && len(images) == 0 && len(markers) == 0 {
-			continue
+			if role != aimodels.RoleUser {
+				continue
+			}
+			text = "[The customer sent a message with no readable text.]"
 		}
 		if len(markers) > 0 {
 			if text != "" {
@@ -814,17 +843,55 @@ func (m *Manager) messageText(msg cmodels.Message) string {
 	return trimmed
 }
 
+// splitReply drops confirmation questions on incomplete answers and after a handoff or resolution.
+func splitReply(answer string, search *searchKnowledgeTool, outcome *runOutcome) (string, string, []int) {
+	partial := strings.Contains(answer, partialMarker)
+	answer = strings.ReplaceAll(answer, partialMarker, "")
+	answer, legacyIDs := splitLegacySources(answer)
+	main, confirm := splitConfirmation(answer)
+	if !hasReplyText(main) {
+		return "", "", nil
+	}
+	main, articleIDs := filterArticleCitations(main, legacyIDs, search.hits, search.citationsEnabled)
+	confirm = withoutInlineCitations(confirm)
+	if partial || outcome.handedOff || outcome.resolved {
+		return main, "", articleIDs
+	}
+	// Skip confirmation when the assistant tried to get an answer but nothing succeeded.
+	attempted := search.searched || len(outcome.calledTools) > 0
+	if attempted && len(search.hits) == 0 && !outcome.hasToolResult {
+		return main, "", articleIDs
+	}
+	return main, confirm, articleIDs
+}
+
+// hasReplyText excludes citations and reply buttons when checking for a visible answer.
+func hasReplyText(answer string) bool {
+	body, _, _ := strings.Cut(answer, suggestionsMarker)
+	return withoutInlineCitations(body) != ""
+}
+
+// splitConfirmation preserves text before the last question and recovers known questions without a marker.
 func splitConfirmation(answer string) (string, string) {
-	idx := strings.LastIndex(answer, confirmMarker)
-	if idx == -1 {
-		return answer, ""
+	answer = strings.TrimSpace(strings.TrimSuffix(answer, confirmMarker))
+	if idx := strings.LastIndex(answer, confirmMarker); idx >= 0 {
+		main := strings.TrimSpace(strings.ReplaceAll(answer[:idx], confirmMarker, ""))
+		answer = strings.TrimSpace(answer[idx+len(confirmMarker):])
+		if hasReplyText(main) {
+			return main, answer
+		}
 	}
-	main := strings.TrimSpace(strings.ReplaceAll(answer[:idx], confirmMarker, ""))
-	confirm := strings.TrimSpace(answer[idx+len(confirmMarker):])
-	if main == "" {
-		return confirm, ""
+	body, _, _ := strings.Cut(answer, suggestionsMarker)
+	body = strings.TrimRight(body, " \t\r\n")
+	start := strings.LastIndexByte(body, '\n') + 1
+	question := withoutInlineCitations(body[start:])
+	if strings.EqualFold(question, confirmationExample) ||
+		strings.EqualFold(question, "Did that help?") ||
+		strings.EqualFold(question, "Did that resolve your question?") ||
+		strings.EqualFold(question, "Did that answer your questions?") {
+		return answer[:start], answer[start:]
 	}
-	return main, confirm
+	return answer, ""
 }
 
 func splitSuggestions(answer string) (string, []string) {
@@ -859,11 +926,24 @@ func suggestedRepliesMeta(suggestions []string) map[string]any {
 	return meta
 }
 
-func messageMetaBool(raw json.RawMessage, key string) bool {
-	var meta map[string]any
-	if err := json.Unmarshal(raw, &meta); err != nil {
-		return false
+// previousReplyFirst moves AI replies posted after prevSeen above the other messages that arrived since.
+func previousReplyFirst(msgs []cmodels.Message, prevSeen int) []cmodels.Message {
+	out := make([]cmodels.Message, 0, len(msgs))
+	var later []cmodels.Message
+	for _, msg := range msgs {
+		if msg.ID > prevSeen && !isAIReply(msg) {
+			later = append(later, msg)
+			continue
+		}
+		out = append(out, msg)
 	}
-	value, _ := meta[key].(bool)
-	return value
+	return append(out, later...)
+}
+
+// isAIReply matches replies from any assistant, so a reassignment mid-run still finds the old reply.
+func isAIReply(msg cmodels.Message) bool {
+	var meta struct {
+		AssistantID int `json:"ai_assistant_id"`
+	}
+	return json.Unmarshal(msg.Meta, &meta) == nil && meta.AssistantID > 0
 }

@@ -1,8 +1,10 @@
 package main
 
 import (
+	"fmt"
 	"strconv"
 
+	almodels "github.com/abhinavxd/libredesk/internal/activity_log/models"
 	"github.com/abhinavxd/libredesk/internal/envelope"
 	"github.com/abhinavxd/libredesk/internal/oidc/models"
 	"github.com/valyala/fasthttp"
@@ -42,7 +44,7 @@ func handleGetOIDC(r *fastglue.Request) error {
 func handleCreateOIDC(r *fastglue.Request) error {
 	var (
 		app = r.Context.(*App)
-		req = models.OIDC{}
+		req = models.OIDC{VerifyEmail: true}
 	)
 	if err := r.Decode(&req, "json"); err != nil {
 		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, app.i18n.T("errors.parsingRequest"), nil, envelope.GeneralError)
@@ -60,7 +62,6 @@ func handleCreateOIDC(r *fastglue.Request) error {
 
 	// Reload the auth manager to update the OIDC providers.
 	if err := reloadAuth(app); err != nil {
-		app.lo.Error("error reloading auth", "error", err)
 		return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, app.i18n.T("globals.messages.somethingWentWrong"), nil, envelope.GeneralError)
 	}
 
@@ -74,7 +75,7 @@ func handleCreateOIDC(r *fastglue.Request) error {
 func handleUpdateOIDC(r *fastglue.Request) error {
 	var (
 		app = r.Context.(*App)
-		req = models.OIDC{}
+		req = models.OIDC{VerifyEmail: true}
 	)
 	id, err := strconv.Atoi(r.RequestCtx.UserValue("id").(string))
 	if err != nil || id == 0 {
@@ -90,9 +91,18 @@ func handleUpdateOIDC(r *fastglue.Request) error {
 		return sendErrorEnvelope(r, err)
 	}
 
+	before, err := app.oidc.Get(id)
+	if err != nil {
+		return sendErrorEnvelope(r, err)
+	}
+
 	updatedOIDC, err := app.oidc.Update(id, req)
 	if err != nil {
 		return sendErrorEnvelope(r, err)
+	}
+
+	if after, err := app.oidc.Get(id); err == nil {
+		logOIDCChanges(r, before, after)
 	}
 	if !updatedOIDC.Enabled {
 		app.auth.RemoveProvider(id)
@@ -100,7 +110,6 @@ func handleUpdateOIDC(r *fastglue.Request) error {
 
 	// Reload the auth manager to update the OIDC providers.
 	if err := reloadAuth(app); err != nil {
-		app.lo.Error("error reloading auth", "error", err)
 		return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, app.i18n.T("globals.messages.somethingWentWrong"), nil, envelope.GeneralError)
 	}
 
@@ -122,8 +131,28 @@ func handleDeleteOIDC(r *fastglue.Request) error {
 	}
 	app.auth.RemoveProvider(id)
 	if err := reloadAuth(app); err != nil {
-		app.lo.Error("error reloading auth", "error", err)
 		return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, app.i18n.T("globals.messages.somethingWentWrong"), nil, envelope.GeneralError)
 	}
 	return r.SendEnvelope(true)
+}
+
+// logOIDCChanges records the provider settings that differ between two loads of an OIDC provider.
+func logOIDCChanges(r *fastglue.Request, before, after models.OIDC) {
+	var (
+		app     = r.Context.(*App)
+		changes = app.activityLog.NewChanges()
+	)
+	changes.Value(app.i18n.T("globals.terms.name"), before.Name, after.Name)
+	changes.URL(app.i18n.T("globals.terms.providerURL"), before.ProviderURL, after.ProviderURL)
+	changes.Secret(app.i18n.T("globals.terms.clientID"), before.ClientID, after.ClientID)
+	changes.Secret(app.i18n.T("globals.terms.clientSecret"), before.ClientSecret, after.ClientSecret)
+	changes.Bool(app.i18n.T("globals.terms.enabled"), before.Enabled, after.Enabled)
+	changes.Bool(app.i18n.T("globals.messages.requireVerifiedEmail"), before.VerifyEmail, after.VerifyEmail)
+	if changes.Empty() {
+		return
+	}
+	app.activityLog.Record(almodels.OIDCUpdated, activityActor(r), almodels.TargetOIDC, after.ID, "activityLog.oidcUpdated",
+		"name", after.Name,
+		"id", fmt.Sprintf("#%d", after.ID),
+		"changes", changes.String())
 }

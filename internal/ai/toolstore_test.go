@@ -9,6 +9,7 @@ import (
 	"github.com/abhinavxd/libredesk/internal/crypto"
 	"github.com/abhinavxd/libredesk/internal/envelope"
 	"github.com/abhinavxd/libredesk/internal/stringutil"
+	"github.com/abhinavxd/libredesk/internal/testutil"
 	"github.com/jmoiron/sqlx/types"
 	"github.com/knadh/go-i18n"
 	"github.com/zerodha/logf"
@@ -24,6 +25,23 @@ func newTestManager(t *testing.T) *Manager {
 	}
 	lo := logf.New(logf.Opts{})
 	return &Manager{lo: &lo, i18n: tr, encryptionKey: testEncryptionKey, pendingRuns: make(map[string]*pendingAgentRun)}
+}
+
+func TestToolDisplayNameDefaultsToName(t *testing.T) {
+	m := newTestManager(t)
+	for _, tc := range []struct{ displayName, want string }{
+		{"", "get_order"},
+		{"   ", "get_order"},
+		{"  Look up order  ", "Look up order"},
+	} {
+		tool := &models.Tool{Name: "get_order", DisplayName: tc.displayName, URL: "https://api.example.com/order", Method: "GET"}
+		if err := m.validateToolInput(tool); err != nil {
+			t.Fatalf("display name %q: %v", tc.displayName, err)
+		}
+		if tool.DisplayName != tc.want {
+			t.Fatalf("display name %q: got %q, want %q", tc.displayName, tool.DisplayName, tc.want)
+		}
+	}
 }
 
 func decodeToolAuth(t *testing.T, raw types.JSONText) models.ToolAuth {
@@ -58,6 +76,8 @@ func TestValidateToolInput(t *testing.T) {
 		{"non-http url", func(tl *models.Tool) { tl.URL = "ftp://x/y" }, true},
 		{"url without host", func(tl *models.Tool) { tl.URL = "http:///nohost" }, true},
 		{"invalid params json", func(tl *models.Tool) { tl.Parameters = types.JSONText("not json") }, true},
+		{"140-char display name ok", func(tl *models.Tool) { tl.DisplayName = strings.Repeat("a", 140) }, false},
+		{"display name too long", func(tl *models.Tool) { tl.DisplayName = strings.Repeat("a", 141) }, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -78,6 +98,46 @@ func TestValidateToolInput(t *testing.T) {
 				t.Fatalf("expected InputError (400), got %#v", err)
 			}
 		})
+	}
+}
+
+func TestUpdateToolReportsCredentialChangesBeforeMasking(t *testing.T) {
+	db := testutil.NewDB(t, "ai_tool_auth")
+	lo := logf.New(logf.Opts{})
+	m, err := New(Opts{Ctx: t.Context(), DB: db, Lo: &lo, I18n: testutil.NewI18n(t), EncryptionKey: testEncryptionKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Close)
+	tool, err := m.CreateTool(models.Tool{
+		Name: "get_order", Method: "GET", URL: "https://api.example.com/order",
+		Auth: types.JSONText(`{"headers":[{"key":"Authorization","value":"original"}]}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	masked := tool.Auth
+	for _, tc := range []struct {
+		name    string
+		auth    types.JSONText
+		changed bool
+	}{
+		{"masked", masked, false},
+		{"blank", types.JSONText(`{"headers":[{"key":"Authorization","value":""}]}`), false},
+		{"replaced", types.JSONText(`{"headers":[{"key":"Authorization","value":"replacement"}]}`), true},
+		{"masked after replacement", masked, false},
+	} {
+		tool.Auth = tc.auth
+		saved, err := m.UpdateTool(tool.ID, tool, nil /** requiresApproval **/)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if saved.AuthChanged != tc.changed {
+			t.Errorf("%s: changed = %v, want %v", tc.name, saved.AuthChanged, tc.changed)
+		}
+		if string(saved.Before.Auth) != string(masked) || string(saved.After.Auth) != string(masked) {
+			t.Errorf("%s: tool credentials were not masked", tc.name)
+		}
 	}
 }
 

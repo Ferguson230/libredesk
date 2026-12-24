@@ -51,24 +51,29 @@ var (
 	ErrProviderUnavailable = errors.New("AI provider unavailable")
 )
 
+type settingsStore interface {
+	GetAppTimezone() string
+}
+
 type Manager struct {
 	q             queries
 	db            *sqlx.DB
 	lo            *logf.Logger
 	i18n          *i18n.I18n
+	settings      settingsStore
 	encryptionKey string
 	chunkCfg      stringutil.ChunkConfig
 	index         *embeddingIndex
 	// indexReady is closed once the boot-time index load finishes; Search blocks on it.
 	indexReady   chan struct{}
 	reindexMu    sync.Mutex
-	reconcileMu  sync.Mutex
+	reconcileNow chan struct{}
 	genMu        sync.Mutex
-	gen          map[genKey]uint64
+	gen          map[genKey]*embedGeneration
 	pendingRunMu sync.Mutex
 	pendingRuns  map[string]*pendingAgentRun
-	// tagGen is bumped on every tag vector purge; an in-flight tag reindex only commits if its gen is still current.
-	tagGen atomic.Uint64
+	// embeddingGen invalidates outstanding vector writes when the embedding provider changes.
+	embeddingGen atomic.Uint64
 	// embedSem caps concurrent background embed jobs.
 	embedSem           chan struct{}
 	httpClient         *http.Client
@@ -87,6 +92,7 @@ type Opts struct {
 	Lo            *logf.Logger
 	EncryptionKey string
 	DialControl   ssrf.Control
+	Settings      settingsStore
 }
 
 // ProviderConfigView is the sanitized provider config returned to admins, with the API key dummy-masked.
@@ -106,14 +112,12 @@ type queries struct {
 	DeletePrompt                 *sqlx.Stmt `query:"delete-prompt"`
 	GetKnowledgeBaseItems        *sqlx.Stmt `query:"get-knowledge-base-items"`
 	GetKnowledgeBaseItem         *sqlx.Stmt `query:"get-knowledge-base-item"`
-	KnowledgeBaseItemExists      *sqlx.Stmt `query:"knowledge-base-item-exists"`
 	InsertKnowledgeBaseItem      *sqlx.Stmt `query:"insert-knowledge-base-item"`
 	UpdateKnowledgeBaseItem      *sqlx.Stmt `query:"update-knowledge-base-item"`
 	DeleteKnowledgeBaseItem      *sqlx.Stmt `query:"delete-knowledge-base-item"`
 	SetKnowledgeBaseFingerprint  *sqlx.Stmt `query:"set-knowledge-base-embedded-fingerprint"`
 	GetEmbeddableHelpArticles    *sqlx.Stmt `query:"get-embeddable-help-articles"`
 	GetEmbeddableHelpArticle     *sqlx.Stmt `query:"get-embeddable-help-article"`
-	HelpArticleExists            *sqlx.Stmt `query:"help-article-exists"`
 	SetHelpArticleFingerprint    *sqlx.Stmt `query:"set-help-article-embedded-fingerprint"`
 	DeleteOrphanArticleVectors   *sqlx.Stmt `query:"delete-orphan-help-article-embeddings"`
 	InsertEmbedding              *sqlx.Stmt `query:"insert-embedding"`
@@ -127,7 +131,7 @@ type queries struct {
 	GetEnabledToolsByIDs         *sqlx.Stmt `query:"get-enabled-tools-by-ids"`
 	GetEnabledCopilotToolIDs     *sqlx.Stmt `query:"get-enabled-copilot-tool-ids"`
 	GetEnabledGenerateToolIDs    *sqlx.Stmt `query:"get-enabled-generate-reply-tool-ids"`
-	GetToolAuth                  *sqlx.Stmt `query:"get-tool-auth"`
+	GetToolForUpdate             *sqlx.Stmt `query:"get-tool-for-update"`
 	InsertTool                   *sqlx.Stmt `query:"insert-tool"`
 	UpdateTool                   *sqlx.Stmt `query:"update-tool"`
 	DeleteTool                   *sqlx.Stmt `query:"delete-tool"`
@@ -149,11 +153,13 @@ func New(opts Opts) (*Manager, error) {
 		db:            opts.DB,
 		lo:            opts.Lo,
 		i18n:          opts.I18n,
+		settings:      opts.Settings,
 		encryptionKey: opts.EncryptionKey,
 		chunkCfg:      stringutil.DefaultChunkConfig(),
 		index:         newEmbeddingIndex(),
 		indexReady:    make(chan struct{}),
-		gen:           make(map[genKey]uint64),
+		reconcileNow:  make(chan struct{}, 1),
+		gen:           make(map[genKey]*embedGeneration),
 		pendingRuns:   make(map[string]*pendingAgentRun),
 		embedSem:      make(chan struct{}, maxConcurrentEmbeds),
 		httpClient: &http.Client{
@@ -333,6 +339,11 @@ func (m *Manager) UpdateProviderConfig(providerType string, in models.ProviderCo
 		return envelope.NewError(envelope.InputError, m.i18n.T("globals.messages.somethingWentWrong"), nil)
 	}
 
+	// Serialize the read and write with vector commits so each save compares against the model it replaces.
+	if providerType == models.ProviderTypeEmbedding {
+		m.reindexMu.Lock()
+		defer m.reindexMu.Unlock()
+	}
 	existing, err := m.getRawProviderConfig(providerType)
 	if err != nil {
 		return err
@@ -371,7 +382,7 @@ func (m *Manager) UpdateProviderConfig(providerType string, in models.ProviderCo
 	// A changed embedding model, dimension count, or backend URL produces vectors incomparable to the stored ones.
 	if providerType == models.ProviderTypeEmbedding && (existing.Model != cfg.Model || existing.Dimensions != cfg.Dimensions || existing.BaseURL != cfg.BaseURL) {
 		m.lo.Info("embedding provider changed, reindexing knowledge base", "old_model", existing.Model, "new_model", cfg.Model, "old_base_url", existing.BaseURL, "new_base_url", cfg.BaseURL)
-		m.purgeTagEmbeddings()
+		m.embeddingProviderChanged()
 		m.ReindexAll()
 	}
 	return nil
@@ -392,7 +403,7 @@ func (m *Manager) TestProviderConfig(providerType string, in models.ProviderConf
 		}
 		cfg.APIKey = stored.APIKey
 	}
-	client := NewOpenAIClient(cfg, m.lo, m.providerHTTPClient)
+	client := NewOpenAIClient(cfg, m.lo, m.providerHTTPClient, m.WorkspaceLocation())
 
 	if providerType == models.ProviderTypeCompletion {
 		if _, err := client.SendPrompt(context.Background(), models.PromptPayload{SystemPrompt: "You are a connection test.", UserPrompt: "Reply with OK."}); err != nil {
@@ -410,6 +421,18 @@ func (m *Manager) TestProviderConfig(providerType string, in models.ProviderConf
 			"configured", strconv.Itoa(cfg.Dimensions), "returned", strconv.Itoa(len(vec))), nil)
 	}
 	return nil
+}
+
+// WorkspaceLocation returns UTC when the workspace timezone is unset or invalid.
+func (m *Manager) WorkspaceLocation() *time.Location {
+	if m.settings == nil {
+		return time.UTC
+	}
+	loc, err := time.LoadLocation(m.settings.GetAppTimezone())
+	if err != nil {
+		return time.UTC
+	}
+	return loc
 }
 
 func (m *Manager) validatePrompt(title, content string) error {
@@ -472,10 +495,13 @@ func (m *Manager) getProviderClient(providerType string) (ProviderClient, error)
 	if err != nil {
 		return nil, err
 	}
-	return NewOpenAIClient(cfg, m.lo, m.providerHTTPClient), nil
+	return NewOpenAIClient(cfg, m.lo, m.providerHTTPClient, m.WorkspaceLocation()), nil
 }
 
 func (m *Manager) providerError(err error) error {
+	if errors.Is(err, context.Canceled) {
+		return envelope.NewError(envelope.GeneralError, m.i18n.T("ai.providerUnavailable"), nil)
+	}
 	if errors.Is(err, ErrInvalidAPIKey) {
 		m.lo.Error("invalid provider API key")
 		return envelope.NewError(envelope.InputError, m.i18n.T("ai.invalidAPIKey"), nil)

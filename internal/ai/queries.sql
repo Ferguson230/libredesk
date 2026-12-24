@@ -30,14 +30,21 @@ SELECT id, created_at, updated_at, type, title, content, enabled, source, source
 -- name: get-knowledge-base-item
 SELECT id, created_at, updated_at, type, title, content, enabled, source, source_url, embedded_fingerprint FROM ai_knowledge_base WHERE id = $1;
 
--- name: knowledge-base-item-exists
-SELECT EXISTS(SELECT 1 FROM ai_knowledge_base WHERE id = $1);
-
 -- name: insert-knowledge-base-item
 INSERT INTO ai_knowledge_base (type, title, content, enabled, source, source_url) VALUES ($1, $2, $3, $4, $5, $6) RETURNING *;
 
 -- name: update-knowledge-base-item
-UPDATE ai_knowledge_base SET title = $2, content = $3, enabled = $4, updated_at = now() WHERE id = $1 RETURNING *;
+WITH updated AS (
+    UPDATE ai_knowledge_base
+    SET title = $2, content = $3, enabled = $4, updated_at = now(),
+        embedded_fingerprint = CASE WHEN $4 AND title = $2 AND content = $3 THEN embedded_fingerprint ELSE '' END
+    WHERE id = $1
+    RETURNING id, created_at, updated_at, type, title, content, enabled, source, source_url, embedded_fingerprint
+), removed AS (
+    DELETE FROM embeddings e USING updated u
+    WHERE u.embedded_fingerprint = '' AND e.source_type = 'snippet' AND e.source_id = u.id
+)
+SELECT id, created_at, updated_at, type, title, content, enabled, source, source_url, embedded_fingerprint FROM updated;
 
 -- name: delete-knowledge-base-item
 DELETE FROM ai_knowledge_base WHERE id = $1;
@@ -73,9 +80,6 @@ SELECT a.id, a.title, a.content, a.status, a.ai_enabled, a.embedded_fingerprint,
 FROM help_articles a
 WHERE a.id = $1;
 
--- name: help-article-exists
-SELECT EXISTS(SELECT 1 FROM help_articles WHERE id = $1);
-
 -- name: set-help-article-embedded-fingerprint
 UPDATE help_articles SET embedded_fingerprint = $2 WHERE id = $1;
 
@@ -103,10 +107,10 @@ SELECT id, name FROM tags ORDER BY id;
 SELECT id, source_type, source_id, chunk_text, embedding, dimensions FROM embeddings;
 
 -- name: get-tools
-SELECT id, created_at, updated_at, name, description, url, method, auth, parameters, enabled, requires_verification, copilot_enabled, generate_reply_enabled, requires_agent_approval FROM ai_tools ORDER BY updated_at DESC;
+SELECT id, created_at, updated_at, name, display_name, description, url, method, auth, parameters, enabled, requires_verification, copilot_enabled, generate_reply_enabled, requires_agent_approval FROM ai_tools ORDER BY updated_at DESC;
 
 -- name: get-enabled-tools-by-ids
-SELECT id, created_at, updated_at, name, description, url, method, auth, parameters, enabled, requires_verification, copilot_enabled, generate_reply_enabled, requires_agent_approval FROM ai_tools WHERE enabled = true AND id = ANY($1);
+SELECT id, created_at, updated_at, name, display_name, description, url, method, auth, parameters, enabled, requires_verification, copilot_enabled, generate_reply_enabled, requires_agent_approval FROM ai_tools WHERE enabled = true AND id = ANY($1);
 
 -- name: get-enabled-copilot-tool-ids
 SELECT id FROM ai_tools WHERE enabled = true AND copilot_enabled = true ORDER BY id;
@@ -115,25 +119,25 @@ SELECT id FROM ai_tools WHERE enabled = true AND copilot_enabled = true ORDER BY
 SELECT id FROM ai_tools WHERE enabled = true AND generate_reply_enabled = true ORDER BY id;
 
 -- name: get-tool
-SELECT id, created_at, updated_at, name, description, url, method, auth, parameters, enabled, requires_verification, copilot_enabled, generate_reply_enabled, requires_agent_approval FROM ai_tools WHERE id = $1;
+SELECT id, created_at, updated_at, name, display_name, description, url, method, auth, parameters, enabled, requires_verification, copilot_enabled, generate_reply_enabled, requires_agent_approval FROM ai_tools WHERE id = $1;
 
--- name: get-tool-auth
-SELECT auth FROM ai_tools WHERE id = $1;
+-- name: get-tool-for-update
+SELECT * FROM ai_tools WHERE id = $1 FOR UPDATE;
 
 -- name: insert-tool
-INSERT INTO ai_tools (name, description, url, method, auth, parameters, enabled, requires_verification, copilot_enabled, generate_reply_enabled, requires_agent_approval)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *;
+INSERT INTO ai_tools (name, display_name, description, url, method, auth, parameters, enabled, requires_verification, copilot_enabled, generate_reply_enabled, requires_agent_approval)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING *;
 
 -- name: update-tool
-UPDATE ai_tools SET name = $2, description = $3, url = $4, method = $5, auth = $6, parameters = $7, enabled = $8, requires_verification = $9, copilot_enabled = $10, generate_reply_enabled = $11, requires_agent_approval = $12, updated_at = now()
+UPDATE ai_tools SET name = $2, display_name = $3, description = $4, url = $5, method = $6, auth = $7, parameters = $8, enabled = $9, requires_verification = $10, copilot_enabled = $11, generate_reply_enabled = $12, requires_agent_approval = $13, updated_at = now()
 WHERE id = $1 RETURNING *;
 
 -- name: delete-tool
 DELETE FROM ai_tools WHERE id = $1;
 
 -- name: get-copilot-messages
-SELECT role, content FROM (
-    SELECT id, role, content FROM copilot_messages WHERE conversation_id = $1 AND user_id = $2 ORDER BY id DESC LIMIT $3
+SELECT role, content, created_at FROM (
+    SELECT id, role, content, created_at FROM copilot_messages WHERE conversation_id = $1 AND user_id = $2 ORDER BY id DESC LIMIT $3
 ) latest ORDER BY id;
 
 -- name: insert-copilot-message

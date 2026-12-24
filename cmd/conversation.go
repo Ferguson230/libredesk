@@ -384,11 +384,12 @@ func handleGetConversation(r *fastglue.Request) error {
 	if err != nil {
 		return sendErrorEnvelope(r, err)
 	}
-	conv.PreviousConversations = filterCurrentPreviousConv(prev, conv.UUID)
+	// The current conversation stays in the list; the sidebar highlights it, like the conversation list does.
+	conv.PreviousConversations = prev
 	return r.SendEnvelope(conv)
 }
 
-// handleDownloadConversationTranscript sends the conversation transcript as a text file download.
+// handleDownloadConversationTranscript downloads the public transcript as plain text.
 func handleDownloadConversationTranscript(r *fastglue.Request) error {
 	var (
 		app   = r.Context.(*App)
@@ -401,7 +402,7 @@ func handleDownloadConversationTranscript(r *fastglue.Request) error {
 		return sendErrorEnvelope(r, err)
 	}
 
-	conversation, err := enforceConversationAccess(app, uuid, user)
+	conv, err := enforceConversationAccess(app, uuid, user)
 	if err != nil {
 		return sendErrorEnvelope(r, err)
 	}
@@ -412,8 +413,8 @@ func handleDownloadConversationTranscript(r *fastglue.Request) error {
 		return sendErrorEnvelope(r, err)
 	}
 
-	transcript := app.conversation.BuildTranscript(*conversation, messages, time.Now())
-	safeRef := stringutil.SanitizeFilename(conversation.ReferenceNumber)
+	transcript := app.conversation.BuildTranscript(*conv, messages, time.Now() /* downloadedAt */)
+	safeRef := stringutil.SanitizeFilename(conv.ReferenceNumber)
 	filename := fmt.Sprintf("transcript-%s.txt", safeRef)
 	r.RequestCtx.Response.Header.Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": filename}))
 	r.RequestCtx.Response.Header.Set("X-Content-Type-Options", "nosniff")
@@ -547,7 +548,7 @@ func handleUpdateUserAssignee(r *fastglue.Request) error {
 	)
 
 	if err := r.Decode(&req, "json"); err != nil {
-		app.lo.Error("error decoding assignee change request", "error", err)
+		app.lo.Debug("error decoding assignee change request", "error", err)
 		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, app.i18n.T("errors.parsingRequest"), nil, envelope.InputError)
 	}
 
@@ -739,7 +740,7 @@ func handleUpdateConversationtags(r *fastglue.Request) error {
 	return r.SendEnvelope(true)
 }
 
-// handleUpdateConversationCustomAttributes updates custom attributes of a conversation.
+// handleUpdateConversationCustomAttributes replaces the custom attributes of a conversation, or merges them when merge=true.
 func handleUpdateConversationCustomAttributes(r *fastglue.Request) error {
 	var (
 		app        = r.Context.(*App)
@@ -763,13 +764,18 @@ func handleUpdateConversationCustomAttributes(r *fastglue.Request) error {
 	}
 
 	// Update custom attributes.
-	if err := app.conversation.UpdateConversationCustomAttributes(uuid, attributes); err != nil {
+	if r.RequestCtx.QueryArgs().GetBool("merge") {
+		err = app.conversation.MergeConversationCustomAttributes(uuid, attributes, user)
+	} else {
+		err = app.conversation.UpdateConversationCustomAttributes(uuid, attributes, user)
+	}
+	if err != nil {
 		return sendErrorEnvelope(r, err)
 	}
 	return r.SendEnvelope(true)
 }
 
-// handleUpdateContactCustomAttributes updates custom attributes of a contact.
+// handleUpdateContactCustomAttributes adds to the custom attributes of a contact, and removes those sent as null when merge=true.
 func handleUpdateContactCustomAttributes(r *fastglue.Request) error {
 	var (
 		app        = r.Context.(*App)
@@ -791,11 +797,21 @@ func handleUpdateContactCustomAttributes(r *fastglue.Request) error {
 	if err != nil {
 		return sendErrorEnvelope(r, err)
 	}
-	if err := app.user.SaveCustomAttributes(conversation.ContactID, attributes, false); err != nil {
+	if r.RequestCtx.QueryArgs().GetBool("merge") {
+		err = app.user.MergeCustomAttributes(conversation.ContactID, attributes)
+	} else {
+		err = app.user.SaveCustomAttributes(conversation.ContactID, attributes, false /** replace **/)
+	}
+	if err != nil {
 		return sendErrorEnvelope(r, err)
 	}
-	// Broadcast update.
-	app.conversation.BroadcastContactUpdate(conversation.ContactID, map[string]any{"custom_attributes": attributes})
+	// The request may hold only some attributes, so broadcast the full saved set.
+	if contact, err := app.user.Get(conversation.ContactID, "" /** email **/, []string{} /** userType **/); err != nil {
+		app.lo.Error("error fetching contact to broadcast custom attributes", "contact_id", conversation.ContactID, "error", err)
+	} else {
+		app.conversation.BroadcastContactUpdate(conversation.ContactID, map[string]any{"custom_attributes": contact.CustomAttributes})
+	}
+	app.automation.EvaluateConversationUpdateRulesByID(conversation.ID, uuid, models.EventConversationContactAttributesChange, user)
 	return r.SendEnvelope(true)
 }
 
@@ -857,16 +873,6 @@ func handleRemoveTeamAssignee(r *fastglue.Request) error {
 	return r.SendEnvelope(true)
 }
 
-// filterCurrentPreviousConv removes the current conversation from the list of previous conversations.
-func filterCurrentPreviousConv(convs []cmodels.PreviousConversation, uuid string) []cmodels.PreviousConversation {
-	for i, c := range convs {
-		if c.UUID == uuid {
-			return append(convs[:i], convs[i+1:]...)
-		}
-	}
-	return []cmodels.PreviousConversation{}
-}
-
 // handleCreateConversation creates a new conversation and sends a message to it.
 func handleCreateConversation(r *fastglue.Request) error {
 	var (
@@ -890,6 +896,17 @@ func handleCreateConversation(r *fastglue.Request) error {
 	user, err := app.user.GetAgentCachedOrLoad(auser.ID)
 	if err != nil {
 		return sendErrorEnvelope(r, err)
+	}
+
+	if req.Initiator == umodels.UserTypeContact {
+		canWriteAsContact, err := app.authz.Enforce(user, "messages", "write_as_contact")
+		if err != nil {
+			app.lo.Error("error checking permission", "error", err)
+			return sendErrorEnvelope(r, envelope.NewError(envelope.GeneralError, app.i18n.T("globals.messages.somethingWentWrong"), nil))
+		}
+		if !canWriteAsContact {
+			return sendErrorEnvelope(r, envelope.NewError(envelope.PermissionError, app.i18n.T("status.deniedPermission"), nil))
+		}
 	}
 
 	var (
@@ -1004,7 +1021,8 @@ func handleCreateConversation(r *fastglue.Request) error {
 		}
 		_, sendErr = app.conversation.QueueReply(media, req.InboxID, auser.ID, contactID, conversationUUID, "" /** content **/, nil /** to **/, nil /** cc **/, nil /** bcc **/, "" /** sendFrom **/, meta)
 	case req.Initiator == umodels.UserTypeAgent:
-		_, sendErr = app.conversation.QueueReply(media, req.InboxID, auser.ID, contactID, conversationUUID, req.Content, to, req.CC, req.BCC, req.SendFrom, map[string]any{} /** meta **/)
+		content := app.conversation.RenderStaffTemplate(conversationUUID, auser.ID, req.Content)
+		_, sendErr = app.conversation.QueueReply(media, req.InboxID, auser.ID, contactID, conversationUUID, content, to, req.CC, req.BCC, req.SendFrom, map[string]any{} /** meta **/)
 	case req.Initiator == umodels.UserTypeContact:
 		agentInitiated = false
 		_, sendErr = app.conversation.CreateContactMessage(media, contactID, conversationUUID, req.Content, cmodels.ContentTypeHTML, true, req.SourceID, auser.ID)
@@ -1121,6 +1139,13 @@ func validateCreateConversationRequest(req createConversationRequest, app *App) 
 		return "", envelope.NewError(envelope.InputError, app.i18n.T("globals.messages.somethingWentWrong"), nil)
 	}
 
+	// The assignee is checked before the conversation exists because a failed assignment after creation is not reported.
+	if req.AssignedAgentID > 0 {
+		if err := app.conversation.ValidateUserAssignee(req.AssignedAgentID); err != nil {
+			return "", err
+		}
+	}
+
 	// Validate custom attribute keys. Skip unknown keys.
 	if len(req.CustomAttributes) > 0 {
 		attrs, err := app.customAttribute.GetAll("conversation")
@@ -1158,13 +1183,7 @@ func resolveWhatsAppContact(app *App, req createConversationRequest) (int, error
 		return 0, err
 	}
 	waID := dialCode + local
-	contact := umodels.User{
-		Type:             umodels.UserTypeContact,
-		FirstName:        req.FirstName,
-		LastName:         req.LastName,
-		CustomAttributes: json.RawMessage(`{}`),
-	}
-	id, err := app.user.UpsertContactByChannelIdentity(whatsappChannel.ChannelWhatsApp, waID, &contact)
+	id, err := app.user.UpsertContactByChannelIdentity(whatsappChannel.ChannelWhatsApp, waID, req.FirstName, req.LastName, time.Now().Truncate(time.Second) /** validFrom **/)
 	if err != nil {
 		return 0, err
 	}

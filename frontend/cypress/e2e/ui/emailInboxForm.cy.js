@@ -23,6 +23,7 @@ const inboxFixture = () => ({
   config: {
     auth_type: 'password',
     reply_to: 'replies@example.com',
+    original_sender_headers: ['X-Original-Sender', 'Reply-To'],
     enable_plus_addressing: true,
     imap: [
       {
@@ -135,10 +136,56 @@ describe('Email inbox form', () => {
       expect(request.body.config.imap[0].read_interval).to.eq('5m')
       expect(request.body.config.smtp[0].max_conns).to.eq(10)
       expect(request.body.config.enable_plus_addressing).to.eq(true)
+      expect(request.body.config.original_sender_headers).to.deep.eq([])
     })
     cy.location('pathname').should('eq', '/admin/inboxes')
     cy.contains('New support inbox').should('be.visible')
   })
+
+  for (const [protocol, value] of [
+    ['None', 'none'],
+    ['Login', 'login'],
+    ['CRAM', 'cram'],
+    ['Plain', 'plain']
+  ]) {
+    it(`validates and saves SMTP credentials with ${protocol} authentication`, () => {
+      openManualForm()
+      fillRequiredFields()
+      field('smtp.username').clear()
+      field('smtp.password').clear()
+      cy.toggleEmailInboxAdvanced('smtp')
+      cy.contains('label', 'Authentication Protocol').parent().find('[role="combobox"]').click()
+      cy.contains('[role="option"]', new RegExp(`^${protocol}$`)).click()
+      submit()
+      if (protocol === 'None') {
+        cy.wait('@createInbox').then(({ request }) => {
+          expect(request.body.config.smtp[0].auth_protocol).to.eq('none')
+          expect(request.body.config.smtp[0].username).to.eq('')
+          expect(request.body.config.smtp[0].password).to.eq('')
+        })
+      } else {
+        cy.get('@createInbox.all').should('have.length', 0)
+        field('smtp.username').parent().parent().should('contain.text', 'Required')
+        field('smtp.password').parent().parent().should('contain.text', 'Required')
+        field('smtp.username').type('support@example.com')
+        submit()
+        field('smtp.password').should('have.attr', 'aria-invalid', 'true')
+        cy.get('@createInbox.all').should('have.length', 0)
+        field('smtp.username').clear()
+        field('smtp.password').type('test-password')
+        submit()
+        field('smtp.username').should('have.attr', 'aria-invalid', 'true')
+        cy.get('@createInbox.all').should('have.length', 0)
+        field('smtp.username').type('support@example.com')
+        submit()
+        cy.wait('@createInbox').then(({ request }) => {
+          expect(request.body.config.smtp[0].auth_protocol).to.eq(value)
+          expect(request.body.config.smtp[0].username).to.eq('support@example.com')
+          expect(request.body.config.smtp[0].password).to.eq('test-password')
+        })
+      }
+    })
+  }
 
   it('loads saved fields once and saves values from closed sections', () => {
     cy.visit(editPath)
@@ -163,6 +210,8 @@ describe('Email inbox form', () => {
       expect(request.body.prompt_tags_on_reply).to.eq(true)
       expect(request.body.config).to.deep.eq({
         ...inboxFixture().config,
+        allow_auto_generated: false,
+        cc_on_automated_replies: false,
         imap: [{ ...inboxFixture().config.imap[0], password: '' }],
         smtp: [{ ...inboxFixture().config.smtp[0], password: '' }]
       })
@@ -186,10 +235,7 @@ describe('Email inbox form', () => {
     field('smtp.max_conns').clear().type('5')
     cy.toggleEmailInboxAdvanced('smtp')
     cy.setEmailInboxSection('options', true)
-    cy.contains('[data-section="options"] p', /^CSAT surveys$/i)
-      .parent()
-      .find('[role="switch"]')
-      .click()
+    cy.switchFieldIn('Options', 'CSAT Surveys').click()
     cy.setEmailInboxSection('imap', false)
     cy.setEmailInboxSection('smtp', false)
     cy.setEmailInboxSection('options', false)
@@ -202,6 +248,23 @@ describe('Email inbox form', () => {
       expect(request.body.config.smtp[0].max_conns).to.eq(5)
       expect(request.body.csat_enabled).to.eq(false)
     })
+  })
+
+  it('shows survey guidance on focus without changing the switch or submitting', () => {
+    cy.visit(editPath)
+    cy.setEmailInboxSection('options', true)
+    cy.get('[role="tooltip"]').should('not.exist')
+    const help = () => cy.get('button[aria-label="CSAT survey help"]')
+    help().should('have.attr', 'type', 'button')
+    help().scrollIntoView()
+    help().focus()
+    cy.get('[role="tooltip"]')
+      .should('contain.text', 'create an automation rule')
+      .and('contain.text', 'only sent once per conversation')
+    cy.focused().type('{esc}')
+    cy.get('[role="tooltip"]').should('not.exist')
+    cy.switchFieldIn('Options', 'CSAT Surveys').should('have.attr', 'aria-checked', 'true')
+    cy.get('@updateInbox.all').should('have.length', 0)
   })
 
   it('reveals every invalid section and focuses the first invalid field', () => {
@@ -371,6 +434,86 @@ describe('Email inbox form', () => {
     cy.get('@updateInbox.all').should('have.length', 1)
   })
 
+  it('creates a Microsoft app-only inbox without a redirect', () => {
+    cy.visit(newPath)
+    cy.contains('Create an email inbox').click()
+    cy.contains('button', 'Microsoft (app-only)').click()
+    field('name').type('Shared support')
+    field('from').type('Shared Support <shared@contoso.com>')
+    field('imap.host').should('have.value', 'outlook.office365.com')
+    field('smtp.host').should('have.value', 'smtp.office365.com')
+    field('imap.username').should('have.value', 'shared@contoso.com')
+    field('smtp.username').should('have.value', 'shared@contoso.com')
+    field('imap.password').should('not.be.visible')
+    field('smtp.password').should('not.be.visible')
+    field('oauth.tenant_id').type('common')
+    submit()
+    field('oauth.tenant_id').should('have.attr', 'aria-invalid', 'true')
+    field('oauth.client_id').should('have.attr', 'aria-invalid', 'true')
+    field('oauth.client_secret').should('have.attr', 'aria-invalid', 'true')
+    cy.get('@createInbox.all').should('have.length', 0)
+    field('oauth.tenant_id').clear().type('contoso.onmicrosoft.com')
+    field('oauth.client_id').type('app-id')
+    field('oauth.client_secret').type('app-secret')
+    submit()
+    cy.wait('@createInbox').then(({ request }) => {
+      const { config } = request.body
+      expect(config.auth_type).to.eq('oauth2_app')
+      expect(config.oauth).to.deep.eq({
+        provider: 'microsoft',
+        tenant_id: 'contoso.onmicrosoft.com',
+        client_id: 'app-id',
+        client_secret: 'app-secret'
+      })
+      expect(config.imap[0]).to.include({
+        host: 'outlook.office365.com',
+        port: 993,
+        tls_type: 'tls',
+        username: 'shared@contoso.com'
+      })
+      expect(config.smtp[0]).to.include({
+        host: 'smtp.office365.com',
+        port: 587,
+        tls_type: 'starttls',
+        username: 'shared@contoso.com'
+      })
+    })
+    cy.location('pathname').should('eq', '/admin/inboxes')
+  })
+
+  it('keeps the stored app-only secret and offers no reconnect', () => {
+    inbox.config.auth_type = 'oauth2_app'
+    inbox.config.oauth = {
+      provider: 'microsoft',
+      tenant_id: 'contoso.onmicrosoft.com',
+      client_id: 'app-id',
+      client_secret: maskedSecret,
+      access_token: maskedSecret,
+      refresh_token: maskedSecret
+    }
+    cy.visit(editPath)
+    cy.get('[data-testid="app-only-status"]').should('contain.text', 'Microsoft (app-only)')
+    cy.contains('button', 'Reconnect').should('not.be.visible')
+    field('oauth.tenant_id').should('have.value', 'contoso.onmicrosoft.com')
+    field('oauth.client_secret').should('have.value', maskedSecret)
+    field('name').clear().type('Renamed shared')
+    field('from').clear().type('sales@contoso.com')
+    submit()
+    cy.wait('@updateInbox').then(({ request }) => {
+      expect(request.body.config.auth_type).to.eq('oauth2_app')
+      expect(request.body.config.imap[0].username).to.eq(inbox.config.imap[0].username)
+      expect(request.body.config.smtp[0].username).to.eq(inbox.config.smtp[0].username)
+      expect(request.body.config.oauth).to.deep.eq({
+        provider: 'microsoft',
+        tenant_id: 'contoso.onmicrosoft.com',
+        client_id: 'app-id',
+        client_secret: '',
+        access_token: '',
+        refresh_token: ''
+      })
+    })
+  })
+
   it('reveals OAuth advanced validation errors', () => {
     inbox.config.auth_type = 'oauth2'
     inbox.config.oauth = { provider: 'microsoft', client_id: 'test-client' }
@@ -379,14 +522,11 @@ describe('Email inbox form', () => {
     submit()
     field('smtp.idle_timeout').should('be.visible').and('have.focus')
     cy.setEmailInboxSection('options', true)
-    cy.contains('[data-section="options"] p', 'Enable plus addressing')
-      .parent()
-      .find('[role="switch"]')
-      .should('be.disabled')
+    cy.switchFieldIn('Options', 'Enable plus addressing').should('be.disabled')
     cy.get('@updateInbox.all').should('have.length', 0)
   })
 
-  it('fits a narrow viewport and keeps the save action visible', () => {
+  it('fits a narrow viewport and keeps the save action reachable', () => {
     cy.viewport(390, 844)
     cy.visit(editPath)
     field('aliases[0].email').should('be.visible')
@@ -401,7 +541,7 @@ describe('Email inbox form', () => {
     cy.get('form').should(($form) => {
       expect($form[0].scrollWidth).to.be.at.most($form[0].clientWidth)
     })
-    cy.get('form button[type="submit"]').should('be.visible')
+    cy.get('form button[type="submit"]').scrollIntoView().should('be.visible')
     cy.screenshot('email-inbox-mobile-connection', { capture: 'viewport' })
   })
 
@@ -431,5 +571,47 @@ describe('Email inbox form', () => {
     cy.get('[data-section="options"]').scrollIntoView()
     cy.screenshot('email-inbox-options', { capture: 'viewport' })
     cy.get('@updateInbox.all').should('have.length', 0)
+  })
+})
+
+describe('Email inbox options', () => {
+  it('saves generated mail and automated reply CC independently', () => {
+    const stamp = Date.now()
+    const generated = () => cy.switchFieldIn('Options', 'Accept automatically generated emails')
+    const carryCC = () => cy.switchFieldIn('Options', 'Carry CC on automated replies')
+    cy.login()
+    cy.intercept('POST', '**/api/v1/inboxes').as('create')
+    openManualForm()
+    fillRequiredFields()
+    // Keep the inbox disabled so no worker connects to the dummy mail servers.
+    field('name').closest('section').find('[role="switch"]').click()
+    field('name').clear().type(`Mail options ${stamp}`)
+    field('from').clear().type(`support.${stamp}@example.com`)
+    cy.setEmailInboxSection('options', true)
+    generated().should('have.attr', 'aria-checked', 'false')
+    carryCC().should('have.attr', 'aria-checked', 'false')
+    generated().click()
+    submit()
+    cy.wait('@create').then(({ response }) => {
+      expect(response.statusCode).to.eq(200)
+      expect(response.body.data.enabled).to.eq(false)
+      const id = response.body.data.id
+      const edit = () => {
+        cy.visit(`/admin/inboxes/${id}/edit`)
+        cy.setEmailInboxSection('options', true)
+      }
+      edit()
+      generated().should('have.attr', 'aria-checked', 'true')
+      carryCC().should('have.attr', 'aria-checked', 'false')
+      generated().click()
+      carryCC().click()
+      cy.intercept('PUT', `**/api/v1/inboxes/${id}`).as('update')
+      submit()
+      cy.wait('@update').its('response.statusCode').should('eq', 200)
+      edit()
+      generated().should('have.attr', 'aria-checked', 'false')
+      carryCC().should('have.attr', 'aria-checked', 'true')
+      cy.api('DELETE', `/api/v1/inboxes/${id}`).its('status').should('eq', 200)
+    })
   })
 })

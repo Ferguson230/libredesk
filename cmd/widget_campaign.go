@@ -36,11 +36,9 @@ func handleWidgetCampaign(r *fastglue.Request) error {
 		return sendErrorEnvelope(r, campaignInputError(app))
 	}
 	ctx.Now = time.Now()
-	ctx.Visitor = getWidgetIsVisitor(r)
-	contact, err := widgetContact(r)
-	if err != nil {
-		return sendErrorEnvelope(r, err)
-	}
+	// An email reply can turn a visitor into a contact without signing them in.
+	contact := widgetContact(r)
+	ctx.Visitor = contact.ExternalUserID.String == ""
 	ctx.ContactID = contact.ID
 	inbox, err := getWidgetInbox(r)
 	if err != nil {
@@ -54,7 +52,7 @@ func handleWidgetCampaign(r *fastglue.Request) error {
 	if err != nil {
 		return sendErrorEnvelope(r, campaignInputError(app))
 	}
-	if err := checkConversationPermissions(app, config, ctx.Visitor, contact.ID, inbox.ID); err != nil {
+	if err := checkConversationPermissions(app, config, getWidgetIsVisitor(r), contact.ID, inbox.ID); err != nil {
 		return r.SendEnvelope(nil)
 	}
 	loc, err := time.LoadLocation(app.setting.GetAppTimezone())
@@ -191,27 +189,29 @@ func campaignWithinHours(app *App, c proactive.Campaign, now time.Time, loc *tim
 	if err := json.Unmarshal(hours.Hours, &working); err != nil {
 		return false, campaignInputError(app)
 	}
+	previousDate := local.AddDate(0, 0, -1)
+	previous := working[previousDate.Weekday().String()]
 	for _, holiday := range holidays {
 		if holiday.Date == local.Format(time.DateOnly) {
 			return false, nil
 		}
+		if holiday.Date == previousDate.Format(time.DateOnly) {
+			previous = bhmodels.WorkingHours{}
+		}
 	}
-	day, ok := working[local.Weekday().String()]
-	if !ok {
-		return false, nil
-	}
+	day := working[local.Weekday().String()]
 	clock := local.Format("15:04")
-	return withinWorkingHours(clock, day), nil
+	return withinWorkingHours(clock, day, previous), nil
 }
 
-func withinWorkingHours(clock string, day bhmodels.WorkingHours) bool {
-	if day.Open == day.Close {
-		return false
+func withinWorkingHours(clock string, day, previous bhmodels.WorkingHours) bool {
+	if day.Open < day.Close && clock >= day.Open && clock < day.Close {
+		return true
 	}
-	if day.Open < day.Close {
-		return clock >= day.Open && clock < day.Close
+	if day.Open > day.Close && clock >= day.Open {
+		return true
 	}
-	return clock >= day.Open || clock < day.Close
+	return previous.Open > previous.Close && clock < previous.Close
 }
 
 func campaignSender(app *App, id int) (umodels.User, error) {

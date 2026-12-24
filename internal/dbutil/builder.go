@@ -7,12 +7,15 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/abhinavxd/libredesk/internal/stringutil"
 )
 
 // ErrTooManyGroups is returned when a filter exceeds MaxFilterGroups. Callers map it to a user-facing error.
 var ErrTooManyGroups = errors.New("too many filter groups")
+
+var ErrInvalidDuration = errors.New("filter requires a positive duration")
 
 var dateOnlyRe = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
 
@@ -44,10 +47,11 @@ const maxInValues = 100
 
 // PaginationOptions represents the options for paginating a query.
 type PaginationOptions struct {
-	Page     int
-	PageSize int
-	OrderBy  string
-	Order    string
+	Page         int
+	PageSize     int
+	OrderBy      string
+	Order        string
+	ReuseMatches bool
 	// Location is the IANA timezone date-only filters are resolved in; empty falls back to UTC.
 	Location string
 }
@@ -79,23 +83,13 @@ func (n FilterNode) isEmpty() bool {
 // AllowedFields is a map of model names to a list of allowed fields for that model.
 type AllowedFields map[string][]string
 
-// FieldRenderer renders a leaf condition for a field that does not map to a plain column,
-// e.g. conversation tags rendered as a subquery. paramIndex is the next positional placeholder.
-type FieldRenderer func(operator, value string, paramIndex int) (string, []any, error)
-
-// FieldRenderers maps model -> field -> renderer.
+// FieldRenderers maps each model and field to its SQL definition.
 type FieldRenderers map[string]map[string]FieldRenderer
 
-func (r FieldRenderers) get(model, field string) (FieldRenderer, bool) {
-	if r == nil {
-		return nil, false
-	}
-	fields, ok := r[model]
-	if !ok {
-		return nil, false
-	}
-	fn, ok := fields[field]
-	return fn, ok
+// FieldRenderer supplies a timestamp expression for date comparisons or renders a complete condition.
+type FieldRenderer struct {
+	Timestamp string
+	Render    func(operator, value string, paramIndex int) (string, []any, error)
 }
 
 // BuildPaginatedQuery builds a paginated query from the given base query, existing arguments, pagination options, filters JSON, allowed fields, and optional custom field renderers.
@@ -136,6 +130,31 @@ func BuildPaginatedQuery(baseQuery string, existingArgs []any, opts PaginationOp
 	args = append(args, opts.PageSize, offset)
 
 	return query, args, nil
+}
+
+// BuildCountedPaginatedQuery fills page, count, and sort slots, using the template's matching CTE when ReuseMatches is set.
+func BuildCountedPaginatedQuery(payloadQuery, pageBase string, existingArgs []any, opts PaginationOptions, filtersJSON string, allowedFields AllowedFields, renderers FieldRenderers) (string, []any, error) {
+	pageQuery, pageArgs, err := BuildPaginatedQuery(pageBase, existingArgs, opts, filtersJSON, allowedFields, renderers)
+	if err != nil {
+		return "", nil, err
+	}
+	countQuery, _, err := BuildFilterQuery(pageBase, existingArgs, filtersJSON, allowedFields, renderers, opts.Location)
+	if err != nil {
+		return "", nil, err
+	}
+	order := ""
+	if opts.OrderBy != "" {
+		order = strings.ToUpper(opts.Order)
+	}
+	if opts.ReuseMatches {
+		pageOrder := ""
+		if opts.OrderBy != "" {
+			pageOrder = fmt.Sprintf(" ORDER BY sort_value %s NULLS LAST", order)
+		}
+		pageQuery = fmt.Sprintf("SELECT id, sort_value FROM matching%s LIMIT $%d OFFSET $%d",
+			pageOrder, len(pageArgs)-1, len(pageArgs))
+	}
+	return fmt.Sprintf(payloadQuery, pageQuery, countQuery, order), pageArgs, nil
 }
 
 // BuildFilterQuery appends validated filter conditions with AND to a base query that already has a WHERE clause.
@@ -295,8 +314,9 @@ func buildNode(node FilterNode, args *[]any, next *int, allowedFields AllowedFie
 }
 
 func buildLeaf(f FilterNode, args *[]any, next *int, allowedFields AllowedFields, renderers FieldRenderers, loc string) (string, error) {
-	if render, ok := renderers.get(f.Model, f.Field); ok {
-		sql, rArgs, err := render(f.Operator, f.Value, *next)
+	renderer := renderers[f.Model][f.Field]
+	if renderer.Render != nil {
+		sql, rArgs, err := renderer.Render(f.Operator, f.Value, *next)
 		if err != nil {
 			return "", err
 		}
@@ -305,21 +325,45 @@ func buildLeaf(f FilterNode, args *[]any, next *int, allowedFields AllowedFields
 		return sql, nil
 	}
 
-	modelFields, ok := allowedFields[f.Model]
-	if !ok {
-		return "", fmt.Errorf("invalid model: %s", f.Model)
-	}
-	if !slices.Contains(modelFields, f.Field) {
-		return "", fmt.Errorf("invalid field: %s for model: %s", f.Field, f.Model)
+	field := renderer.Timestamp
+	if field == "" {
+		modelFields, ok := allowedFields[f.Model]
+		if !ok {
+			return "", fmt.Errorf("invalid model: %s", f.Model)
+		}
+		if !slices.Contains(modelFields, f.Field) {
+			return "", fmt.Errorf("invalid field: %s for model: %s", f.Field, f.Model)
+		}
+		field = f.Model + "." + f.Field
 	}
 
 	if valueRequiredOperators[f.Operator] && strings.TrimSpace(f.Value) == "" {
 		return "", fmt.Errorf("operator %q requires a value", f.Operator)
 	}
 
-	field := fmt.Sprintf("%s.%s", f.Model, f.Field)
-
 	switch f.Operator {
+	case "older than", "within the last", "within the next":
+		if renderer.Timestamp == "" {
+			return "", fmt.Errorf("operator %q requires a timestamp field", f.Operator)
+		}
+
+		duration, err := time.ParseDuration(f.Value)
+		if err != nil || duration <= 0 {
+			return "", ErrInvalidDuration
+		}
+
+		// Bind elapsed seconds so a 24h window stays 24 hours across daylight saving changes.
+		interval := fmt.Sprintf("make_interval(secs => $%d)", *next)
+		*args = append(*args, duration.Seconds())
+		*next++
+		switch f.Operator {
+		case "within the last":
+			return fmt.Sprintf("(%s >= NOW() - %s AND %s <= NOW())", field, interval, field), nil
+		case "within the next":
+			return fmt.Sprintf("(%s > NOW() AND %s <= NOW() + %s)", field, field, interval), nil
+		default:
+			return fmt.Sprintf("%s < NOW() - %s", field, interval), nil
+		}
 	case "equals":
 		if dateOnlyRe.MatchString(f.Value) {
 			cond := fmt.Sprintf("(%s >= ($%d::date)::timestamp AT TIME ZONE $%d AND %s < ($%d::date + 1)::timestamp AT TIME ZONE $%d)", field, *next, *next+1, field, *next, *next+1)

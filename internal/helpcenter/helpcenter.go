@@ -29,18 +29,22 @@ import (
 )
 
 const (
-	maxCollectionDepth = 3
-	defaultLocale      = "en"
-	defaultAccentColor = "#1f93ff"
-	maxCardAuthors     = 3
-	maxSearchQueryLen  = 200
-	maxSlugLen         = 200
-	maxNameLen         = 200
-	maxPageTitleLen    = 200
-	maxMetaDescLen     = 500
+	maxCollectionDepth  = 3
+	defaultLocale       = "en"
+	defaultAccentColor  = "#1f93ff"
+	maxCardAuthors      = 3
+	maxSearchQueryLen   = 200
+	maxSearchExcerptLen = 240
+	maxSlugLen          = 200
+	maxNameLen          = 200
+	maxPageTitleLen     = 200
+	maxMetaDescLen      = 500
 
 	// minSearchQueryLen mirrors the typeahead's floor; shorter terms miss the trigram index and seq-scan.
 	minSearchQueryLen = 2
+
+	// searchSnippetLead is how many characters a search preview keeps before the first query match.
+	searchSnippetLead = 60
 
 	// searchLogRetentionDays bounds both what insights read and what the cleaner keeps.
 	searchLogRetentionDays = 90
@@ -213,7 +217,6 @@ type queries struct {
 	GetPublishedArticlesByCollection *sqlx.Stmt `query:"get-published-articles-by-collection"`
 	SearchPublishedArticles          *sqlx.Stmt `query:"search-published-articles"`
 	IncrementArticleViewCount        *sqlx.Stmt `query:"increment-article-view-count"`
-	IncrementPublishedArticleView    *sqlx.Stmt `query:"increment-published-article-view-count"`
 
 	InsertArticleFeedback    *sqlx.Stmt `query:"insert-article-feedback"`
 	InsertSearchQuery        *sqlx.Stmt `query:"insert-search-query"`
@@ -379,28 +382,40 @@ func (m *Manager) UpdateHelpCenter(id int, req HelpCenterRequest) (models.HelpCe
 // ToggleHelpCenterActive flips a help center between live and paused.
 func (m *Manager) ToggleHelpCenterActive(id int) (models.HelpCenter, error) {
 	var hc models.HelpCenter
-	if err := m.q.ToggleHelpCenter.Get(&hc, id); err != nil {
+	tx, err := m.db.Beginx()
+	if err != nil {
+		m.lo.Error("error starting transaction", "error", err)
+		return hc, envelope.NewError(envelope.GeneralError, m.i18n.T("globals.messages.somethingWentWrong"), nil)
+	}
+	defer tx.Rollback()
+	if err := tx.Stmtx(m.q.ToggleHelpCenter).Get(&hc, id); err != nil {
 		m.lo.Error("error toggling help center active status", "error", err, "id", id)
 		return hc, envelope.NewError(envelope.GeneralError, m.i18n.T("globals.messages.somethingWentWrong"), nil)
 	}
-	// A paused help center 404s publicly, so its articles must leave the AI index too.
-	m.reindexHelpCenterArticles(id)
+	if err := m.commitArticleVisibility(tx, m.q.GetHelpCenterArticleIDs, id); err != nil {
+		return models.HelpCenter{}, err
+	}
 	fillThemeDefaults(&hc)
 	return hc, nil
 }
 
-func (m *Manager) reindexHelpCenterArticles(helpCenterID int) {
-	if m.indexer == nil {
-		return
-	}
+// commitArticleVisibility collects affected articles before committing so a failed lookup rolls back the visibility change.
+func (m *Manager) commitArticleVisibility(tx *sqlx.Tx, stmt *sqlx.Stmt, id int) error {
 	var ids []int
-	if err := m.q.GetHelpCenterArticleIDs.Select(&ids, helpCenterID); err != nil {
-		m.lo.Error("error fetching help center articles", "error", err, "help_center_id", helpCenterID)
-		return
+	if m.indexer != nil {
+		if err := tx.Stmtx(stmt).Select(&ids, id); err != nil {
+			m.lo.Error("error fetching affected help articles", "error", err, "id", id)
+			return envelope.NewError(envelope.GeneralError, m.i18n.T("globals.messages.somethingWentWrong"), nil)
+		}
 	}
-	for _, id := range ids {
-		m.indexer.ReindexHelpArticle(id)
+	if err := tx.Commit(); err != nil {
+		m.lo.Error("error committing article visibility change", "error", err, "id", id)
+		return envelope.NewError(envelope.GeneralError, m.i18n.T("globals.messages.somethingWentWrong"), nil)
 	}
+	for _, articleID := range ids {
+		m.indexer.ReindexHelpArticle(articleID)
+	}
+	return nil
 }
 
 // DeleteHelpCenter deletes a help center by ID.
@@ -438,6 +453,22 @@ func (m *Manager) GetCollectionByID(id int) (models.Collection, error) {
 	return collection, nil
 }
 
+// GetCollectionPath returns a collection preceded by its ancestors, root first.
+func (m *Manager) GetCollectionPath(collection models.Collection) []models.Collection {
+	if collection.ID == 0 {
+		return nil
+	}
+	path := []models.Collection{collection}
+	for path[0].ParentID != nil && len(path) < maxCollectionDepth {
+		parent, err := m.GetCollectionByID(*path[0].ParentID)
+		if err != nil {
+			break
+		}
+		path = append([]models.Collection{parent}, path...)
+	}
+	return path
+}
+
 // CreateCollection creates a new collection; the help center row lock keeps a concurrent re-parent from pushing the new node past maxCollectionDepth.
 func (m *Manager) CreateCollection(helpCenterID int, req CollectionRequest) (models.Collection, error) {
 	var collection models.Collection
@@ -446,9 +477,6 @@ func (m *Manager) CreateCollection(helpCenterID int, req CollectionRequest) (mod
 	}
 	if req.Locale == "" {
 		req.Locale = defaultLocale
-	}
-	if err := m.validateHelpCenterServesLocale(helpCenterID, req.Locale); err != nil {
-		return collection, err
 	}
 	req.Icon = sanitizeIconName(req.Icon)
 
@@ -459,6 +487,9 @@ func (m *Manager) CreateCollection(helpCenterID int, req CollectionRequest) (mod
 	}
 	defer tx.Rollback()
 	if err := m.lockHelpCenter(tx, helpCenterID); err != nil {
+		return collection, err
+	}
+	if err := m.validateHelpCenterServesLocale(tx, helpCenterID, req.Locale); err != nil {
 		return collection, err
 	}
 	if req.ParentID != nil {
@@ -511,7 +542,7 @@ func (m *Manager) UpdateCollection(id int, req CollectionRequest) (models.Collec
 	if err != nil {
 		return collection, err
 	}
-	if err := m.validateHelpCenterServesLocale(existing.HelpCenterID, req.Locale); err != nil {
+	if err := m.validateHelpCenterServesLocale(tx, existing.HelpCenterID, req.Locale); err != nil {
 		return collection, err
 	}
 	if req.Locale != existing.Locale {
@@ -536,13 +567,9 @@ func (m *Manager) UpdateCollection(id int, req CollectionRequest) (models.Collec
 		m.lo.Error("error updating collection", "error", err, "id", id)
 		return collection, envelope.NewError(envelope.GeneralError, m.i18n.T("globals.messages.somethingWentWrong"), nil)
 	}
-	if err := tx.Commit(); err != nil {
-		m.lo.Error("error committing collection update", "error", err, "id", id)
-		return collection, envelope.NewError(envelope.GeneralError, m.i18n.T("globals.messages.somethingWentWrong"), nil)
+	if err := m.commitArticleVisibility(tx, m.q.GetSubtreeArticleIDs, id); err != nil {
+		return models.Collection{}, err
 	}
-	// A hidden or re-parented collection can take its articles out of reach, and the AI only
-	// cites reachable ones.
-	m.reindexSubtreeArticles(id)
 	return collection, nil
 }
 
@@ -570,28 +597,23 @@ func (m *Manager) UpdateCollectionSortOrders(helpCenterID int, orders map[int]in
 // ToggleCollectionPublished toggles the published status of a collection.
 func (m *Manager) ToggleCollectionPublished(id int) (models.Collection, error) {
 	var collection models.Collection
-	if err := m.q.ToggleCollectionPublished.Get(&collection, id); err != nil {
+	tx, err := m.db.Beginx()
+	if err != nil {
+		m.lo.Error("error starting transaction", "error", err)
+		return collection, envelope.NewError(envelope.GeneralError, m.i18n.T("globals.messages.somethingWentWrong"), nil)
+	}
+	defer tx.Rollback()
+	if err := m.lockHelpCenterByCollection(tx, id); err != nil {
+		return collection, err
+	}
+	if err := tx.Stmtx(m.q.ToggleCollectionPublished).Get(&collection, id); err != nil {
 		m.lo.Error("error toggling collection published status", "error", err, "id", id)
 		return collection, envelope.NewError(envelope.GeneralError, m.i18n.T("globals.messages.somethingWentWrong"), nil)
 	}
-	// Publishing state decides whether the articles below are reachable, and only reachable
-	// articles may be indexed for the AI agent.
-	m.reindexSubtreeArticles(id)
+	if err := m.commitArticleVisibility(tx, m.q.GetSubtreeArticleIDs, id); err != nil {
+		return models.Collection{}, err
+	}
 	return collection, nil
-}
-
-func (m *Manager) reindexSubtreeArticles(collectionID int) {
-	if m.indexer == nil {
-		return
-	}
-	var ids []int
-	if err := m.q.GetSubtreeArticleIDs.Select(&ids, collectionID); err != nil {
-		m.lo.Error("error fetching collection subtree articles", "error", err, "collection_id", collectionID)
-		return
-	}
-	for _, id := range ids {
-		m.indexer.ReindexHelpArticle(id)
-	}
 }
 
 // DeleteCollection deletes a collection by ID.
@@ -1070,18 +1092,26 @@ func (m *Manager) GetPublishedCollectionLocales(helpCenterSlug, collectionSlug s
 	return locales, nil
 }
 
-// SearchPublishedArticles searches published articles in a help center, content trimmed to an excerpt, filtered to locale.
+// SearchPublishedArticles searches published articles in one locale and sets Content to a short plain-text preview.
 func (m *Manager) SearchPublishedArticles(helpCenterSlug, query, locale string, limit int) ([]models.Article, error) {
 	var articles = make([]models.Article, 0)
 	query = strings.TrimSpace(query)
 	if utf8.RuneCountInString(query) < minSearchQueryLen {
 		return articles, nil
 	}
-	query = truncateRunes(query, maxSearchQueryLen)
+	query = stringutil.TruncateRunes(query, maxSearchQueryLen)
 	tsQuery := prefixTSQuery(query)
 	if err := m.q.SearchPublishedArticles.Select(&articles, helpCenterSlug, dbutil.ContainsPattern(query), limit, locale, tsQuery); err != nil {
 		m.lo.Error("error searching published articles", "error", err, "help_center_slug", helpCenterSlug)
 		return nil, envelope.NewError(envelope.GeneralError, m.i18n.T("globals.messages.somethingWentWrong"), nil)
+	}
+	match := searchMatcher(query)
+	for i := range articles {
+		if articles[i].Excerpt != "" {
+			articles[i].Content = articles[i].Excerpt
+			continue
+		}
+		articles[i].Content = searchSnippet(stringutil.HTMLPreviewText(articles[i].Content), match)
 	}
 	return articles, nil
 }
@@ -1090,12 +1120,6 @@ func (m *Manager) SearchPublishedArticles(helpCenterSlug, query, locale string, 
 func (m *Manager) IncrementArticleViewCount(id int) {
 	if _, err := m.q.IncrementArticleViewCount.Exec(id); err != nil {
 		m.lo.Error("error incrementing article view count", "error", err, "id", id)
-	}
-}
-
-func (m *Manager) IncrementPublishedArticleView(helpCenterSlug, articleSlug, locale string) {
-	if _, err := m.q.IncrementPublishedArticleView.Exec(helpCenterSlug, articleSlug, locale); err != nil {
-		m.lo.Error("error incrementing article view count", "error", err, "slug", articleSlug)
 	}
 }
 
@@ -1111,7 +1135,7 @@ func (m *Manager) RecordArticleFeedback(articleID int, isHelpful bool) error {
 // LogSearch records a public search term and how many results it returned. Terms under
 // the search floor never ran, so logging them would pollute the zero-result insights.
 func (m *Manager) LogSearch(helpCenterID int, query string, resultsCount int) {
-	query = truncateRunes(strings.TrimSpace(query), maxSearchQueryLen)
+	query = stringutil.TruncateRunes(strings.TrimSpace(query), maxSearchQueryLen)
 	if utf8.RuneCountInString(query) < minSearchQueryLen {
 		return
 	}
@@ -1573,11 +1597,12 @@ func (m *Manager) validateCustomDomain(domain string, excludeID int) error {
 	return nil
 }
 
-// validateHelpCenterServesLocale rejects a locale the help center doesn't list.
-func (m *Manager) validateHelpCenterServesLocale(helpCenterID int, locale string) error {
-	hc, err := m.GetHelpCenterByID(helpCenterID)
-	if err != nil {
-		return err
+// validateHelpCenterServesLocale checks allowed locales on the connection holding the help center lock.
+func (m *Manager) validateHelpCenterServesLocale(tx *sqlx.Tx, helpCenterID int, locale string) error {
+	var hc models.HelpCenter
+	if err := tx.Stmtx(m.q.GetHelpCenterByID).Get(&hc, helpCenterID); err != nil {
+		m.lo.Error("error fetching help center locales", "error", err, "help_center_id", helpCenterID)
+		return envelope.NewError(envelope.GeneralError, m.i18n.T("globals.messages.somethingWentWrong"), nil)
 	}
 	if !slices.Contains(parseLocales(hc.AllowedLocales), locale) {
 		return envelope.NewError(envelope.InputError, m.i18n.T("helpCenter.localeNotSupported"), nil)
@@ -1601,7 +1626,7 @@ func GenerateSlug(title string) string {
 
 // withSuffix truncates a slug so the suffix still fits inside maxSlugLen.
 func withSuffix(slug, suffix string) string {
-	return strings.Trim(truncateRunes(slug, maxSlugLen-len(suffix)), "-") + suffix
+	return strings.Trim(stringutil.TruncateRunes(slug, maxSlugLen-len(suffix)), "-") + suffix
 }
 
 func (m *Manager) normalizeHelpCenterRequest(req HelpCenterRequest) (HelpCenterRequest, error) {
@@ -1619,7 +1644,7 @@ func (m *Manager) normalizeHelpCenterRequest(req HelpCenterRequest) (HelpCenterR
 	}
 	theme, err := normalizeTheme(req.Theme)
 	if err != nil {
-		m.lo.Error("error normalizing help center theme", "error", err)
+		m.lo.Debug("error normalizing help center theme", "error", err)
 		return req, envelope.NewError(envelope.InputError, m.i18n.T("helpCenter.invalidTheme"), nil)
 	}
 	req.Theme = theme
@@ -1770,14 +1795,6 @@ func isValidArticleStatus(status string) bool {
 	return status == models.ArticleStatusDraft || status == models.ArticleStatusPublished
 }
 
-func truncateRunes(s string, limit int) string {
-	runes := []rune(s)
-	if len(runes) <= limit {
-		return s
-	}
-	return string(runes[:limit])
-}
-
 // buildArticleSanitizer returns the HTML sanitization policy for article content.
 func buildArticleSanitizer() *bluemonday.Policy {
 	p := bluemonday.UGCPolicy()
@@ -1804,6 +1821,53 @@ func buildArticleSanitizer() *bluemonday.Policy {
 	// unrestricted policy wins, since any matching policy passes.
 	p.AllowAttrs("alt").OnElements("img")
 	return p
+}
+
+// searchSnippet cuts text to preview length, starting just before the first query match when the match would fall outside it.
+func searchSnippet(text string, match *regexp.Regexp) string {
+	var (
+		runes = []rune(text)
+		// Leaves room for both ellipses within maxSearchExcerptLen.
+		size  = maxSearchExcerptLen - 2
+		start = 0
+	)
+	if len(runes) <= size {
+		return text
+	}
+	if match != nil {
+		if loc := match.FindStringIndex(text); loc != nil {
+			if at := utf8.RuneCountInString(text[:loc[0]]); at > size-searchSnippetLead {
+				start = at - searchSnippetLead
+				for start < at && runes[start-1] != ' ' {
+					start++
+				}
+			}
+		}
+	}
+	end := min(start+size, len(runes))
+	out := strings.TrimSpace(string(runes[start:end]))
+	if start > 0 {
+		out = "…" + out
+	}
+	if end < len(runes) {
+		out += "…"
+	}
+	return out
+}
+
+// searchMatcher matches any query word of two or more characters, the same words the search page highlights.
+func searchMatcher(query string) *regexp.Regexp {
+	var words []string
+	for _, word := range strings.Fields(query) {
+		if utf8.RuneCountInString(word) > 1 {
+			words = append(words, regexp.QuoteMeta(word))
+		}
+	}
+	if len(words) == 0 {
+		return nil
+	}
+	match, _ := regexp.Compile("(?i)" + strings.Join(words, "|"))
+	return match
 }
 
 // prefixTSQuery builds an AND-ed prefix tsquery from the reader's search terms.

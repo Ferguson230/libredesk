@@ -4,8 +4,8 @@
   </div>
   <div class="space-y-6">
     <div v-if="currentStep === 1" class="space-y-4 mt-10">
-      <h3 class="font-semibold text-lg">{{ $t('admin.inbox.chooseChannel') }}</h3>
-      <div class="flex space-x-6">
+      <h3 class="ui-heading">{{ $t('admin.inbox.chooseChannel') }}</h3>
+      <FormGrid>
         <MenuCard
           v-for="channel in channels"
           :key="channel.title"
@@ -14,10 +14,9 @@
           :subTitle="channel.subTitle"
           :icon="channel.icon"
           :badge="channel.badge"
-          class="w-full max-w-sm cursor-pointer"
         >
         </MenuCard>
-      </div>
+      </FormGrid>
     </div>
 
     <div v-else-if="currentStep === 2" class="space-y-6">
@@ -59,6 +58,7 @@ import { CustomBreadcrumb } from '@shared-ui/components/ui/breadcrumb/index.js'
 import { Mail, MessageCircle } from 'lucide-vue-next'
 import WhatsAppIcon from '@main/components/icons/WhatsAppIcon.vue'
 import MenuCard from '@main/components/layout/MenuCard.vue'
+import FormGrid from '@shared-ui/components/FormGrid.vue'
 import EmailInboxForm from '@/features/admin/inbox/EmailInboxForm.vue'
 import LivechatInboxForm from '@/features/admin/inbox/LivechatInboxForm.vue'
 import WhatsAppInboxForm from '@/features/admin/inbox/WhatsAppInboxForm.vue'
@@ -67,6 +67,7 @@ import { EMITTER_EVENTS } from '@/constants/emitterEvents.js'
 import { useEmitter } from '@/composables/useEmitter'
 import { handleHTTPError } from '@shared-ui/utils/http.js'
 import { useI18n } from 'vue-i18n'
+import { AUTH_TYPE_OAUTH2_APP } from '@/constants/auth.js'
 
 const { t } = useI18n()
 const emitter = useEmitter()
@@ -146,10 +147,17 @@ const submitForm = (values) => {
     prompt_tags_on_reply: values.prompt_tags_on_reply ?? false,
     config: {
       reply_to: values.reply_to,
+      original_sender_headers: values.original_sender_headers || [],
       enable_plus_addressing: values.enable_plus_addressing,
-      imap: [values.imap],
+      allow_auto_generated: values.allow_auto_generated,
+      cc_on_automated_replies: values.cc_on_automated_replies,
+      imap: values.imap_enabled === false ? [] : [values.imap],
       smtp: [values.smtp]
     }
+  }
+  if (values.auth_type === AUTH_TYPE_OAUTH2_APP) {
+    payload.config.auth_type = values.auth_type
+    payload.config.oauth = values.oauth
   }
   createInbox(payload)
 }

@@ -9,6 +9,9 @@ const http = axios.create({
 // LLM calls can take 30-40s+, well past the default request timeout.
 const AI_TIMEOUT = 120000
 
+// Microsoft credential validation can take 15 seconds before the inbox is saved and reloaded.
+const INBOX_SAVE_TIMEOUT = 30000
+
 function getCSRFToken () {
   const name = 'csrf_token='
   const cookies = document.cookie.split(';')
@@ -151,11 +154,22 @@ const updateSettings = (key, data) =>
     }
   })
 const getSettings = (key) => http.get(`/api/v1/settings/${key}`)
+const getTwoFactor = () => http.get('/api/v1/users/me/2fa')
+const setupTwoFactor = (data) => http.post('/api/v1/users/me/2fa/setup', data)
+const enableTwoFactor = (data) => http.post('/api/v1/users/me/2fa/enable', data)
+const disableTwoFactor = (data) => http.post('/api/v1/users/me/2fa/disable', data)
+const regenerateTwoFactorCodes = (data) => http.post('/api/v1/users/me/2fa/recovery-codes', data)
+const verifyTwoFactorLogin = (data) => http.post('/api/v1/auth/2fa/verify', data)
+const beginLoginTwoFactorSetup = () => http.post('/api/v1/auth/2fa/setup')
+const confirmLoginTwoFactorSetup = (data) => http.post('/api/v1/auth/2fa/setup/confirm', data)
+const getAgentTwoFactor = (id) => http.get(`/api/v1/agents/${id}/2fa`)
+const resetAgentTwoFactor = (id) => http.delete(`/api/v1/agents/${id}/2fa`)
 const login = (data) => http.post(`/api/v1/auth/login`, data, {
   headers: {
     'Content-Type': 'application/json'
   }
 })
+const logout = () => http.post(`/api/v1/auth/logout`)
 const getAutomationRules = (type) =>
   http.get(`/api/v1/automations/rules`, {
     params: { type: type }
@@ -307,12 +321,14 @@ const removeAssignee = (uuid, assignee_type) =>
   http.put(`/api/v1/conversations/${uuid}/assignee/${assignee_type}/remove`)
 const updateContactCustomAttribute = (uuid, data) =>
   http.put(`/api/v1/conversations/${uuid}/contacts/custom-attributes`, data, {
+    params: { merge: true },
     headers: {
       'Content-Type': 'application/json'
     }
   })
 const updateConversationCustomAttribute = (uuid, data) =>
   http.put(`/api/v1/conversations/${uuid}/custom-attributes`, data, {
+    params: { merge: true },
     headers: {
       'Content-Type': 'application/json'
     }
@@ -354,6 +370,11 @@ const sendMessage = (uuid, data) =>
 const getConversation = (uuid) => http.get(`/api/v1/conversations/${uuid}`, { abortOnRoute: true })
 const getConversationTranscript = (uuid) =>
   http.get(`/api/v1/conversations/${uuid}/transcript`, { responseType: 'blob' })
+const getTranscriptTemplate = () =>
+  http.get('/static/public/static/transcript.html', {
+    responseType: 'text',
+    headers: { 'Cache-Control': 'no-cache' }
+  })
 const getContactPageVisits = (uuid) => http.get(`/api/v1/conversations/${uuid}/page-visits`, { abortOnRoute: true })
 const getMacrosCompact = (params) => http.get('/api/v1/macros/compact', { params })
 const searchMacros = (params) => http.get('/api/v1/macros/search', { params })
@@ -407,6 +428,7 @@ const getLanguage = (lang) => http.get(`/api/v1/lang/${lang}`)
 const getAvailableLanguages = () => http.get('/api/v1/lang')
 const createInbox = (data) =>
   http.post('/api/v1/inboxes', data, {
+    timeout: INBOX_SAVE_TIMEOUT,
     headers: {
       'Content-Type': 'application/json'
     }
@@ -416,6 +438,7 @@ const getInbox = (id) => http.get(`/api/v1/inboxes/${id}`)
 const toggleInbox = (id) => http.put(`/api/v1/inboxes/${id}/toggle`)
 const updateInbox = (id, data) =>
   http.put(`/api/v1/inboxes/${id}`, data, {
+    timeout: INBOX_SAVE_TIMEOUT,
     headers: {
       'Content-Type': 'application/json'
     }
@@ -663,6 +686,17 @@ const getCampaignStats = (id, params) => http.get(`/api/v1/inboxes/${id}/campaig
 export default {
  getCampaignStats,
   login,
+  getTwoFactor,
+  setupTwoFactor,
+  enableTwoFactor,
+  disableTwoFactor,
+  regenerateTwoFactorCodes,
+  verifyTwoFactorLogin,
+  beginLoginTwoFactorSetup,
+  confirmLoginTwoFactorSetup,
+  getAgentTwoFactor,
+  resetAgentTwoFactor,
+  logout,
   deleteUser,
   importAgents,
   getAgentImportStatus,
@@ -715,6 +749,7 @@ export default {
   getConversationMessage,
   getConversationMessages,
   getConversationTranscript,
+  getTranscriptTemplate,
   getCurrentUser,
   getCurrentUserTeams,
   getMacrosCompact,
